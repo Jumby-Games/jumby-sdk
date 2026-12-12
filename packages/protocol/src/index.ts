@@ -24,7 +24,30 @@ export interface SessionContext {
     readonly id: string;
     readonly displayName?: string;
   };
+  readonly profile?: PlayerProfile;
   readonly locale?: string;
+}
+
+export interface PlayerProfile {
+  readonly playerId: string;
+  readonly displayName: string;
+  readonly avatarUrl: string | null;
+}
+
+export interface SaveEntry {
+  readonly value: JsonValue;
+  readonly schemaVersion: number;
+}
+
+export interface LeaderboardEntry {
+  readonly rank: number;
+  readonly score: number;
+  readonly player: PlayerProfile;
+}
+
+export interface LeaderboardQuery {
+  leaderboardId: string;
+  periodKey?: string;
 }
 
 type GameSignal = "game.ready" | "game.start" | "game.pause" | "game.resume" | "game.over" | "game.restart";
@@ -34,6 +57,7 @@ export type GameLifecycleEvent =
   | { type: "game.error"; error: BridgeError };
 
 export type ShellLifecycleEvent = Extract<GameLifecycleEvent, { type: "game.pause" | "game.resume" | "game.error" }>;
+export type ShellControlEvent = ShellLifecycleEvent | { type: "game.audioMute"; muted: boolean };
 
 export interface BridgeOperations {
   "analytics.track": {
@@ -41,17 +65,30 @@ export interface BridgeOperations {
     result: null;
   };
   "ads.showRewarded": {
+    params: null | { placement?: string };
+    result: { completed: boolean };
+  };
+  "ads.showCommercial": {
     params: null;
     result: { completed: boolean };
   };
   "save.get": {
     params: { key: string };
-    result: { found: false } | { found: true; value: JsonValue };
+    result: { found: false } | { found: true; value: JsonValue; schemaVersion?: number };
   };
   "save.set": {
-    params: { key: string; value: JsonValue };
+    params: { key: string; value: JsonValue; schemaVersion?: number };
     result: null;
   };
+  "save.delete": { params: { key: string }; result: null };
+  "save.getAll": { params: null; result: Record<string, SaveEntry> };
+  "player.login": { params: null; result: { signedIn: boolean } };
+  "player.getProfile": { params: null; result: PlayerProfile | null };
+  "share.createUrl": { params: { params: Record<string, string> }; result: { url: string } };
+  "share.getParam": { params: { name: string }; result: { value: string | null } };
+  "leaderboards.submitScore": { params: LeaderboardQuery & { score: number }; result: null };
+  "leaderboards.getTopScores": { params: LeaderboardQuery & { limit?: number }; result: LeaderboardEntry[] };
+  "leaderboards.getPlayerRank": { params: LeaderboardQuery; result: LeaderboardEntry | null };
 }
 
 export type BridgeMethod = keyof BridgeOperations;
@@ -103,7 +140,14 @@ export type GameToShellMessage =
 
 export type ShellToGameMessage =
   | InitializeResult
-  | (BridgeEnvelope & { type: "shell.lifecycle"; sessionId: string; event: ShellLifecycleEvent })
+  | (BridgeEnvelope & { type: "shell.lifecycle"; sessionId: string; event: ShellControlEvent })
+  | (BridgeEnvelope & {
+    type: "shell.request.progress";
+    requestId: string;
+    sessionId: string;
+    method: "ads.showCommercial" | "ads.showRewarded";
+    stage: "started";
+  })
   | BridgeResponse;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -127,8 +171,24 @@ export function isBridgeError(value: unknown): value is BridgeError {
 function isSessionContext(value: unknown): value is SessionContext {
   return isRecord(value) && isNonemptyString(value.gameId) && isNonemptyString(value.sessionId) &&
     (value.locale === undefined || isNonemptyString(value.locale)) &&
+    (value.profile === undefined || isPlayerProfile(value.profile)) &&
     (value.player === undefined || (isRecord(value.player) && isNonemptyString(value.player.id) &&
       (value.player.displayName === undefined || isNonemptyString(value.player.displayName))));
+}
+
+export function isHttpUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function isPlayerProfile(value: unknown): value is PlayerProfile {
+  return isRecord(value) && isNonemptyString(value.playerId) && typeof value.displayName === "string" &&
+    (value.avatarUrl === null || isHttpUrl(value.avatarUrl));
 }
 
 export function isGameLifecycleEvent(value: unknown): value is GameLifecycleEvent {
@@ -148,9 +208,10 @@ export function isGameLifecycleEvent(value: unknown): value is GameLifecycleEven
   }
 }
 
-function isShellLifecycleEvent(value: unknown): value is ShellLifecycleEvent {
+function isShellControlEvent(value: unknown): value is ShellControlEvent {
   return isRecord(value) && (value.type === "game.pause" || value.type === "game.resume" ||
-    (value.type === "game.error" && isBridgeError(value.error)));
+    (value.type === "game.error" && isBridgeError(value.error)) ||
+    (value.type === "game.audioMute" && typeof value.muted === "boolean"));
 }
 
 function isDenseArray(value: unknown, isItem: (item: unknown) => boolean): boolean {
@@ -160,7 +221,7 @@ function isDenseArray(value: unknown, isItem: (item: unknown) => boolean): boole
     keys.every((key, index) => key === String(index) && isItem(value[index]));
 }
 
-function isJsonValue(value: unknown): value is JsonValue {
+export function isJsonValue(value: unknown): value is JsonValue {
   const ancestors = new Set<object>();
   const validated = new WeakMap<object, number>();
   function visit(item: unknown, depth: number): boolean {
@@ -179,9 +240,37 @@ function isJsonValue(value: unknown): value is JsonValue {
   return visit(value, 0);
 }
 
+const methods = {
+  "analytics.track": true, "ads.showRewarded": true, "ads.showCommercial": true,
+  "save.get": true, "save.set": true, "save.delete": true, "save.getAll": true,
+  "player.login": true, "player.getProfile": true, "share.createUrl": true, "share.getParam": true,
+  "leaderboards.submitScore": true, "leaderboards.getTopScores": true, "leaderboards.getPlayerRank": true,
+} satisfies Record<BridgeMethod, true>;
+
 function isBridgeMethod(value: unknown): value is BridgeMethod {
-  return value === "analytics.track" || value === "ads.showRewarded" ||
-    value === "save.get" || value === "save.set";
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(methods, value);
+}
+
+export function isSchemaVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+export function isSaveEntries(value: unknown): value is Record<string, SaveEntry> {
+  return isRecord(value) && Object.entries(value).every(([key, entry]) => isNonemptyString(key) &&
+    isRecord(entry) && isSchemaVersion(entry.schemaVersion) && isJsonValue(entry.value));
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isLeaderboardEntry(value: unknown): value is LeaderboardEntry {
+  return isRecord(value) && isSchemaVersion(value.rank) && isFiniteNumber(value.score) && isPlayerProfile(value.player);
+}
+
+function isLeaderboardQuery(value: unknown): value is Record<string, unknown> & LeaderboardQuery {
+  return isRecord(value) && isNonemptyString(value.leaderboardId) &&
+    (value.periodKey === undefined || isNonemptyString(value.periodKey));
 }
 
 function isRequestParams(method: BridgeMethod, value: unknown): boolean {
@@ -190,11 +279,28 @@ function isRequestParams(method: BridgeMethod, value: unknown): boolean {
       return isRecord(value) && isNonemptyString(value.name) &&
         (value.properties === undefined || (isRecord(value.properties) && isJsonValue(value.properties)));
     case "ads.showRewarded":
+      return value === null || (isRecord(value) && (value.placement === undefined || isNonemptyString(value.placement)));
+    case "ads.showCommercial":
+    case "save.getAll":
+    case "player.login":
+    case "player.getProfile":
       return value === null;
     case "save.get":
+    case "save.delete":
       return isRecord(value) && isNonemptyString(value.key);
     case "save.set":
-      return isRecord(value) && isNonemptyString(value.key) && isJsonValue(value.value);
+      return isRecord(value) && isNonemptyString(value.key) && isJsonValue(value.value) &&
+        (value.schemaVersion === undefined || isSchemaVersion(value.schemaVersion));
+    case "share.createUrl":
+      return isRecord(value) && isRecord(value.params) && Object.values(value.params).every((entry) => typeof entry === "string");
+    case "share.getParam":
+      return isRecord(value) && isNonemptyString(value.name);
+    case "leaderboards.submitScore":
+      return isLeaderboardQuery(value) && isFiniteNumber(value.score);
+    case "leaderboards.getTopScores":
+      return isLeaderboardQuery(value) && (value.limit === undefined || isSchemaVersion(value.limit));
+    case "leaderboards.getPlayerRank":
+      return isLeaderboardQuery(value);
   }
 }
 
@@ -202,11 +308,29 @@ function isResponseResult(method: BridgeMethod, value: unknown): boolean {
   switch (method) {
     case "analytics.track":
     case "save.set":
+    case "save.delete":
+    case "leaderboards.submitScore":
       return value === null;
     case "ads.showRewarded":
+    case "ads.showCommercial":
       return isRecord(value) && typeof value.completed === "boolean";
     case "save.get":
-      return isRecord(value) && (value.found === false || (value.found === true && isJsonValue(value.value)));
+      return isRecord(value) && (value.found === false || (value.found === true && isJsonValue(value.value) &&
+        (value.schemaVersion === undefined || isSchemaVersion(value.schemaVersion))));
+    case "save.getAll":
+      return isSaveEntries(value);
+    case "player.login":
+      return isRecord(value) && typeof value.signedIn === "boolean";
+    case "player.getProfile":
+      return value === null || isPlayerProfile(value);
+    case "share.createUrl":
+      return isRecord(value) && isHttpUrl(value.url);
+    case "share.getParam":
+      return isRecord(value) && (value.value === null || typeof value.value === "string");
+    case "leaderboards.getTopScores":
+      return isDenseArray(value, isLeaderboardEntry);
+    case "leaderboards.getPlayerRank":
+      return value === null || isLeaderboardEntry(value);
   }
 }
 
@@ -237,7 +361,10 @@ export function isShellToGameMessage(value: unknown): value is ShellToGameMessag
         isDenseArray(value.capabilities, isNonemptyString)) ||
         (value.ok === false && isBridgeError(value.error)));
     case "shell.lifecycle":
-      return isNonemptyString(value.sessionId) && isShellLifecycleEvent(value.event);
+      return isNonemptyString(value.sessionId) && isShellControlEvent(value.event);
+    case "shell.request.progress":
+      return isNonemptyString(value.sessionId) && isNonemptyString(value.requestId) && value.stage === "started" &&
+        (value.method === "ads.showCommercial" || value.method === "ads.showRewarded");
     case "shell.response":
       return isNonemptyString(value.requestId) && isNonemptyString(value.sessionId) &&
         isBridgeMethod(value.method) && ((value.ok === true && isResponseResult(value.method, value.result)) ||

@@ -16,6 +16,8 @@ pnpm typecheck
 pnpm build
 pnpm test
 pnpm test:dist
+pnpm exec playwright install chromium
+pnpm test:e2e
 ```
 
 Both packages build ESM, CommonJS, and TypeScript declarations. The SDK also builds a standalone classic browser script at `packages/game-sdk/dist/jumby-sdk.global.js`.

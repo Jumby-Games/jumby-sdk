@@ -10,10 +10,18 @@ import {
   type GameLifecycleEvent,
   type InitializeResult,
   type SessionContext,
+  type ShellControlEvent,
 } from "@jumby/protocol";
 import { version } from "../package.json";
+import { JumbyError } from "./error";
+import { Lifecycle, lockFrameScroll } from "./lifecycle";
+import { createModules } from "./modules";
+import type { SaveOptions } from "./save";
 
 export type { GameLifecycleEvent, SessionContext } from "@jumby/protocol";
+export { JumbyError } from "./error";
+export type { SaveOptions } from "./save";
+export type { EconomyState, PurchaseItemOptions } from "./economy";
 export const SDK_VERSION = version;
 export const DEFAULT_SHELL_ORIGIN = "https://jumby.gg";
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -23,17 +31,11 @@ export interface InitializeOptions {
   gameId: string;
   shellOrigin?: string;
   timeoutMs?: number;
+  save?: SaveOptions;
 }
 
 export interface JumbyModule<T> {
   create(sdk: Jumby): T;
-}
-
-export class JumbyError extends Error {
-  constructor(readonly code: string, message: string) {
-    super(message);
-    this.name = "JumbyError";
-  }
 }
 
 type Pending = { reject(error: JumbyError): void };
@@ -44,7 +46,10 @@ type Handshake = Pending & {
 type PendingRequest = Pending & {
   method: BridgeMethod;
   receive(message: BridgeResponse): void;
+  started(): void;
 };
+
+export type JumbyEvent = GameLifecycleEvent | ShellControlEvent;
 
 function validateOrigin(origin: string): string {
   try {
@@ -56,11 +61,14 @@ function validateOrigin(origin: string): string {
   throw new JumbyError("INVALID_ORIGIN", "shellOrigin must be an exact HTTP(S) origin.");
 }
 
-function publicSession({ gameId, sessionId, locale, player }: SessionContext): SessionContext {
+function publicSession({ gameId, sessionId, locale, player, profile }: SessionContext): SessionContext {
   return Object.freeze({
     gameId,
     sessionId,
     ...(locale === undefined ? {} : { locale }),
+    ...(profile === undefined ? {} : { profile: Object.freeze({
+      playerId: profile.playerId, displayName: profile.displayName, avatarUrl: profile.avatarUrl,
+    }) }),
     ...(player === undefined ? {} : {
       player: Object.freeze({
         id: player.id,
@@ -82,6 +90,22 @@ export class Jumby {
   #capabilities: readonly string[] = Object.freeze([]);
   #connection?: { frame: Window; parent: Window; origin: string; timeoutMs: number };
   #disposed = false;
+  #unlockScroll?: () => void;
+  #muted?: boolean;
+  #shellPaused = false;
+  readonly #lifecycle = new Lifecycle();
+  readonly #modules = createModules(this);
+  readonly save = this.#modules.save;
+  readonly economy = this.#modules.economy;
+  readonly analytics = this.#modules.analytics;
+  readonly ads = this.#modules.ads;
+  readonly player = this.#modules.player;
+  readonly share = this.#modules.share;
+  readonly leaderboards = this.#modules.leaderboards;
+
+  get mode(): "shell" | "standalone" | undefined {
+    return this.#session ? (this.#connection ? "shell" : "standalone") : undefined;
+  }
 
   get gameId(): string | undefined {
     return this.#session?.gameId;
@@ -102,7 +126,7 @@ export class Jumby {
   async initialize(options: InitializeOptions): Promise<SessionContext> {
     try {
       if (this.#disposed) throw new JumbyError("DISPOSED", "This SDK instance has been disposed.");
-      if (this.#connection) throw new JumbyError("ALREADY_INITIALIZED", "This SDK instance is already connecting or connected.");
+      if (this.#connection || this.#session) throw new JumbyError("ALREADY_INITIALIZED", "This SDK instance is already connecting or connected.");
       if (typeof options.gameId !== "string" || !options.gameId.trim()) {
         throw new JumbyError("INVALID_GAME_ID", "A game ID is required.");
       }
@@ -111,8 +135,10 @@ export class Jumby {
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
         throw new JumbyError("INVALID_TIMEOUT", "timeoutMs must be a positive 32-bit integer.");
       }
+      this.#modules.configureSave(options.save);
       if (typeof window === "undefined" || window.parent === window) {
-        throw new JumbyError("RUNTIME_UNAVAILABLE", "The Jumby player shell must embed this game in an iframe.");
+        this.#session = Object.freeze({ gameId: options.gameId, sessionId: `local:${options.gameId}` });
+        return this.#session;
       }
       const frame = window;
       const requestId = this.#requestId(frame);
@@ -142,6 +168,7 @@ export class Jumby {
             finish();
             this.#session = publicSession(message.session);
             this.#capabilities = Object.freeze([...new Set(message.capabilities)]);
+            this.#unlockScroll = lockFrameScroll(frame);
             resolve(this.#session);
           },
         };
@@ -159,11 +186,11 @@ export class Jumby {
     }
   }
 
-  on<Type extends GameLifecycleEvent["type"]>(
+  on<Type extends JumbyEvent["type"]>(
     type: Type,
-    listener: (event: Extract<GameLifecycleEvent, { type: Type }>) => void,
+    listener: (event: Extract<JumbyEvent, { type: Type }>) => void,
   ): () => void {
-    const handle: EventListener = (event) => listener((event as CustomEvent<Extract<GameLifecycleEvent, { type: Type }>>).detail);
+    const handle: EventListener = (event) => listener((event as CustomEvent<Extract<JumbyEvent, { type: Type }>>).detail);
     this.#events.addEventListener(type, handle);
     return () => this.#events.removeEventListener(type, handle);
   }
@@ -172,9 +199,20 @@ export class Jumby {
     this.report({ type: "game.ready" });
   }
 
+  start(): void { this.report({ type: "game.start" }); }
+  pause(): void { this.report({ type: "game.pause" }); }
+  resume(): void { this.report({ type: "game.resume" }); }
+  over(): void { this.report({ type: "game.over" }); }
+  restart(): void { this.report({ type: "game.restart" }); }
+  error(error: BridgeError): void { this.report({ type: "game.error", error }); }
+
   report(event: GameLifecycleEvent): void {
     const { sessionId } = this.#requireSession();
-    this.#post({ ...envelope, type: "sdk.lifecycle", sessionId, event });
+    const message = { ...envelope, type: "sdk.lifecycle", sessionId, event };
+    if (!isGameToShellMessage(message)) throw new JumbyError("INVALID_MESSAGE", "Invalid Jumby lifecycle event.");
+    this.#lifecycle.advance(event, () => {
+      if (this.#connection) this.#post(message);
+    });
     this.#dispatch(event);
   }
 
@@ -185,6 +223,7 @@ export class Jumby {
   async request<M extends BridgeMethod>(
     method: M,
     params: BridgeOperations[NoInfer<M>]["params"],
+    options?: { onStart?: () => void; timeoutMs?: number },
   ): Promise<BridgeOperations[M]["result"]> {
     const { sessionId } = this.#requireSession();
     if (!this.hasCapability(method)) {
@@ -192,7 +231,11 @@ export class Jumby {
     }
     const connection = this.#connection;
     if (!connection) throw new JumbyError("RUNTIME_UNAVAILABLE", "The Jumby shell is not connected.");
-    const { frame, timeoutMs } = connection;
+    const { frame } = connection;
+    const timeoutMs = options?.timeoutMs === undefined ? connection.timeoutMs : Math.max(connection.timeoutMs, options.timeoutMs);
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs > 2_147_483_647) {
+      throw new JumbyError("INVALID_TIMEOUT", "Request timeout must be a positive 32-bit integer.");
+    }
     const requestId = this.#requestId(frame);
     return new Promise((resolve, reject) => {
       const finish = () => {
@@ -204,9 +247,19 @@ export class Jumby {
         reject(error);
       };
       const timer = frame.setTimeout(() => fail(new JumbyError("TIMEOUT", `The Jumby shell did not respond to ${method}.`)), timeoutMs);
+      let started = false;
       this.#pending.set(requestId, {
         method,
         reject: fail,
+        started: () => {
+          if (started) return;
+          started = true;
+          try {
+            options?.onStart?.();
+          } catch {
+            this.#dispatch({ type: "game.error", error: { code: "CALLBACK_FAILED", message: "The ad onStart callback threw." } });
+          }
+        },
         receive: (message) => {
           if (!message.ok) return fail(fromBridgeError(message.error));
           finish();
@@ -243,10 +296,21 @@ export class Jumby {
     }
     if (message.sessionId !== this.#session?.sessionId) return;
     if (message.type === "shell.lifecycle") {
-      this.#dispatch(message.event);
+      const control = message.event;
+      if (control.type === "game.audioMute") {
+        if (control.muted === this.#muted) return;
+        this.#muted = control.muted;
+      } else if (control.type === "game.pause" || control.type === "game.resume") {
+        const paused = control.type === "game.pause";
+        if (paused === this.#shellPaused) return;
+        this.#shellPaused = paused;
+      }
+      this.#dispatch(control);
     } else {
       const request = this.#pending.get(message.requestId);
-      if (request?.method === message.method) request.receive(message);
+      if (request?.method !== message.method) return;
+      if (message.type === "shell.request.progress") request.started();
+      else request.receive(message);
     }
   };
 
@@ -276,11 +340,16 @@ export class Jumby {
   }
 
   #disconnect(): void {
+    this.#unlockScroll?.();
+    this.#unlockScroll = undefined;
     this.#connection?.frame.removeEventListener("message", this.#receive);
     this.#connection = undefined;
   }
 
-  #dispatch(event: GameLifecycleEvent): void {
+  #dispatch(event: JumbyEvent): void {
     this.#events.dispatchEvent(new CustomEvent(event.type, { detail: event }));
   }
 }
+
+export const jumby = new Jumby();
+export default jumby;

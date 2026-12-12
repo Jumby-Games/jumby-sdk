@@ -17,11 +17,14 @@ Every message has `channel: BRIDGE_CHANNEL` (`"jumby"`) and `protocolVersion: PR
 | Game → shell | `sdk.initialize` | Send a request ID, game ID, and installed SDK version. |
 | Shell → game | `shell.initialize.result` | Echo the request ID and return the authorized session and capability names, or an error. |
 | Game → shell | `sdk.lifecycle` | Report ready, start, pause, resume, over, restart, or error for the session. |
-| Shell → game | `shell.lifecycle` | Send pause, resume, or error for the session. |
+| Shell → game | `shell.lifecycle` | Send pause, resume, error, or `game.audioMute` with a boolean `muted`. |
 | Game → shell | `sdk.request` | Invoke a feature method with a request ID and session ID. |
 | Shell → game | `shell.response` | Echo request ID, session ID, and method; return a typed result or error. |
+| Shell → game | `shell.request.progress` | Echo the ad request ID, session ID, and method with `stage: "started"` when playback begins. |
 
-`BridgeOperations` defines the parameter and result contracts for `analytics.track`, `ads.showRewarded`, `save.get`, and `save.set`. Share these definitions with the shell; they do not implement any backend service. Analytics properties and save values use finite JSON data (no cycles, sparse arrays, or more than 64 nested containers).
+`BridgeOperations` defines parameter and result contracts for analytics, both ad requests, all four save operations, player login/profile, share URLs/parameters, and leaderboard submission/query. Each granted capability is named after the allowed method. Analytics properties and save values use finite JSON data (no cycles, sparse arrays, or more than 64 nested containers). `save.set` and found `save.get` results can carry a positive `schemaVersion` (defaults to 1); `save.getAll` returns keyed `SaveEntry` records with explicit versions.
+
+Return an opaque per-game identifier via `PlayerProfile.playerId`, not a global user identifier. After successful login, the SDK reloads the game and will handshake again. Return `UNAVAILABLE` or `NOT_IMPLEMENTED` for optional operations the shell cannot service, and use distinct errors for rejected or invalid requests.
 
 ## Shell integration
 

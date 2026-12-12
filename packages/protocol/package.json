@@ -1,0 +1,26 @@
+{
+  "name": "@jumby/protocol",
+  "version": "1.0.0",
+  "description": "Shared Jumby player-shell bridge contracts and runtime validators",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jumby-Games/jumby-sdk.git",
+    "directory": "packages/protocol"
+  },
+  "publishConfig": { "access": "public" },
+  "files": ["dist"],
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+    }
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,cjs --dts --clean --target es2020 --tsconfig ../../tsconfig.base.json"
+  }
+}

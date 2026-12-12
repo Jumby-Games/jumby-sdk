@@ -1,0 +1,32 @@
+{
+  "name": "@jumby/game-sdk",
+  "version": "1.0.0",
+  "description": "Engine-agnostic TypeScript SDK for games running in the Jumby player shell",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jumby-Games/jumby-sdk.git",
+    "directory": "packages/game-sdk"
+  },
+  "publishConfig": { "access": "public" },
+  "files": ["dist"],
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "unpkg": "./dist/jumby-sdk.global.js",
+  "jsdelivr": "./dist/jumby-sdk.global.js",
+  "exports": {
+    ".": {
+      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+    },
+    "./browser": "./dist/jumby-sdk.global.js"
+  },
+  "scripts": {
+    "build": "tsup && tsup --config tsup.browser.config.ts"
+  },
+  "dependencies": {
+    "@jumby/protocol": "workspace:^"
+  }
+}

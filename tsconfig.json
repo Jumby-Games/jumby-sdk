@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "@jumby/protocol": ["./packages/protocol/src/index.ts"]
+    }
+  },
+  "include": ["packages/**/*.ts"]
+}

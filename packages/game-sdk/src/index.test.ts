@@ -71,11 +71,12 @@ describe("Jumby in an embedded game", () => {
     iframe.remove();
   });
 
-  it("requires a parent runtime and an exact origin", async () => {
+  it("requires an exact origin and supports a standalone runtime", async () => {
     await expect(sdk.initialize({ gameId: "g", shellOrigin: "*" })).rejects.toMatchObject({ code: "INVALID_ORIGIN" });
     await expect(sdk.initialize({ gameId: "g", shellOrigin: origin + "/play" })).rejects.toMatchObject({ code: "INVALID_ORIGIN" });
     vi.unstubAllGlobals();
-    await expect(sdk.initialize({ gameId: "g" })).rejects.toMatchObject({ code: "RUNTIME_UNAVAILABLE" });
+    await expect(sdk.initialize({ gameId: "g" })).resolves.toEqual({ gameId: "g", sessionId: "local:g" });
+    expect(sdk.mode).toBe("standalone");
     expect(post).not.toHaveBeenCalled();
   });
 
@@ -144,6 +145,7 @@ describe("Jumby in an embedded game", () => {
     sdk.ready();
     expect(post).toHaveBeenLastCalledWith({ ...envelope, type: "sdk.lifecycle", sessionId, event: { type: "game.ready" } }, origin);
     expect(ready).toHaveBeenCalledWith({ type: "game.ready" });
+    sdk.start();
     sdk.report({ type: "game.over" });
     expect(post).toHaveBeenLastCalledWith({ ...envelope, type: "sdk.lifecycle", sessionId, event: { type: "game.over" } }, origin);
     const control = { ...envelope, type: "shell.lifecycle", sessionId, event: { type: "game.pause" } };
@@ -160,7 +162,7 @@ describe("Jumby in an embedded game", () => {
     const failure = { type: "game.error", error: { code: "RUNTIME_ERROR", message: "Oops" } };
     receive({ ...control, event: failure });
     expect(error).toHaveBeenCalledExactlyOnceWith(failure);
-    expect(post).toHaveBeenCalledTimes(3);
+    expect(post).toHaveBeenCalledTimes(4);
   });
 
   it("gates feature requests and checks response request ID, session, method, and schema", async () => {
@@ -200,5 +202,40 @@ describe("Jumby in an embedded game", () => {
     receive(reply);
     await expect(promise).rejects.toMatchObject({ code: "DISPOSED" });
     expect(sdk.session).toBeUndefined();
+  });
+
+  it("falls back consistently if the shell advertises saves but has not implemented them", async () => {
+    const { promise, reply } = begin();
+    receive({ ...reply, capabilities: ["save.get", "save.set", "save.delete", "save.getAll"] });
+    await promise;
+    const write = sdk.save.set("fallback", 9);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    const { requestId } = sent("sdk.request");
+    receive({
+      ...envelope, type: "shell.response", requestId, sessionId, method: "save.set", ok: false,
+      error: { code: "NOT_IMPLEMENTED", message: "Saves unavailable" },
+    });
+    await expect(write).resolves.toBeUndefined();
+    await expect(sdk.save.get("fallback")).resolves.toBe(9);
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not move a remote economy transaction to local storage after reading the cloud state", async () => {
+    const { promise, reply } = begin();
+    receive({ ...reply, capabilities: ["save.get", "save.set", "save.delete", "save.getAll"] });
+    await promise;
+    const purchase = sdk.economy.purchaseItem({ itemId: "a", currency: "gold", price: 3 });
+    const failed = expect(purchase).rejects.toMatchObject({ code: "UNAVAILABLE" });
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    receive({
+      ...envelope, type: "shell.response", requestId: sent("sdk.request").requestId, sessionId, method: "save.get",
+      ok: true, result: { found: true, value: { currencies: { gold: 5 }, items: {}, upgrades: {} } },
+    });
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(3));
+    receive({
+      ...envelope, type: "shell.response", requestId: sent("sdk.request").requestId, sessionId, method: "save.set",
+      ok: false, error: { code: "UNAVAILABLE", message: "Remote write unavailable" },
+    });
+    await failed;
   });
 });

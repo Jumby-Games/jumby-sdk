@@ -31,6 +31,8 @@ test("the classic browser script exposes window.JumbySDK without imports", async
     script.textContent = await readFile(new URL("dist/jumby-sdk.global.js", sdkRoot), "utf8");
     window.document.head.append(script);
     const { Jumby, DEFAULT_SHELL_ORIGIN } = window.JumbySDK;
+    assert.equal(window.JumbySDK.jumby, window.JumbySDK);
+    assert.ok(window.JumbySDK instanceof Jumby);
     const sdk = new Jumby();
     assert.equal(typeof sdk.initialize, "function");
     assert.equal(DEFAULT_SHELL_ORIGIN, "https://jumby.gg");

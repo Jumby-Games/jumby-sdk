@@ -27,6 +27,7 @@
     "build": "tsup && tsup --config tsup.browser.config.ts"
   },
   "dependencies": {
-    "@jumby/protocol": "workspace:^"
+    "@jumby/protocol": "workspace:^",
+    "fflate": "0.8.2"
   }
 }

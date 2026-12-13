@@ -195,6 +195,10 @@ export class Jumby {
     return () => this.#events.removeEventListener(type, handle);
   }
 
+  loadingStart(): void { this.report({ type: "game.loadingStart" }); }
+  loadingProgress(progress: number): void { this.report({ type: "game.loadingProgress", progress }); }
+  loadingFinished(): void { this.report({ type: "game.loadingFinished" }); }
+
   ready(): void {
     this.report({ type: "game.ready" });
   }

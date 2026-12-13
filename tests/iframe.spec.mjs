@@ -150,6 +150,9 @@ for (const format of ["ESM", "IIFE"]) {
         channel: "jumby", protocolVersion: 1, type: "shell.lifecycle", sessionId: "browser-session",
         event: { type: "game.pause" },
       } }));
+      sdk.loadingStart();
+      sdk.loadingProgress(0.5);
+      sdk.loadingFinished();
       sdk.ready();
       sdk.start();
     });
@@ -204,7 +207,13 @@ for (const format of ["ESM", "IIFE"]) {
       invite: "friend", share: `${host.origin}/?invite=new`, submitted: true, top: [rank], rank, profile: null, singleton: true,
     });
     const received = await page.evaluate(() => window.received);
-    expect(received.filter(({ type }) => type === "sdk.lifecycle").map(({ event }) => event.type)).toEqual(["game.ready", "game.start"]);
+    expect(received.filter(({ type }) => type === "sdk.lifecycle").map(({ event }) => event)).toEqual([
+      { type: "game.loadingStart" },
+      { type: "game.loadingProgress", progress: 0.5 },
+      { type: "game.loadingFinished" },
+      { type: "game.ready" },
+      { type: "game.start" },
+    ]);
     expect(received.filter(({ method }) => method === "analytics.track").map(({ params }) => params.name))
       .toEqual(["level_start", "level_complete", "level_fail", "currency_change", "item_used"]);
     expect(received.find(({ method }) => method === "ads.showRewarded").params).toEqual({ placement: "bonus" });

@@ -1,7 +1,8 @@
-import type { BridgeMethod, BridgeOperations, JsonValue, LeaderboardEntry, LeaderboardQuery, PlayerProfile } from "@jumby/protocol";
+import type { BridgeError, BridgeMethod, BridgeOperations, JsonValue, LeaderboardEntry, LeaderboardQuery, PlayerProfile } from "@jumby/protocol";
 import { createEconomy } from "./economy";
 import { JumbyError } from "./error";
 import type { Jumby } from "./index";
+import { createMultiplayer } from "./multiplayer";
 import { createSave } from "./save";
 
 export interface CommercialOptions {
@@ -25,7 +26,7 @@ export function isUnavailable(error: unknown): boolean {
     error.code === "UNAVAILABLE" || error.code === "UNSUPPORTED_CAPABILITY" || error.code === "NOT_IMPLEMENTED");
 }
 
-export function createModules(sdk: Jumby) {
+export function createModules(sdk: Jumby, reportError: (error: BridgeError) => void) {
   const saves = createSave(sdk);
 
   async function optional<M extends BridgeMethod>(
@@ -108,5 +109,9 @@ export function createModules(sdk: Jumby) {
       return result ? leaderboardEntry(result) : null;
     },
   };
-  return { configureSave: saves.configure, save: saves.api, economy: createEconomy(saves, track), analytics, ads, player, share, leaderboards };
+  const multiplayer = createMultiplayer(sdk, optional, reportError);
+  return {
+    configureSave: saves.configure, save: saves.api, economy: createEconomy(saves, track), analytics, ads, player, share,
+    leaderboards, multiplayer: multiplayer.api, dispose: multiplayer.dispose,
+  };
 }

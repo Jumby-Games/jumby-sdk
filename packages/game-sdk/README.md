@@ -58,6 +58,32 @@ The npm package supports both `import` and `require`. For a WebGL export or othe
 | `player` | `login()` returns false when unavailable or cancelled, and reloads the game on successful sign-in. `getProfile()` returns only `{ playerId, displayName, avatarUrl }` or null. The shell must issue opaque per-game IDs. |
 | `share` | `createUrl(params?)` and `getParam(name)` use the shell page, or the local page in standalone mode. If unavailable in an embed, they return null. |
 | `leaderboards` | `submitScore(id, score, periodKey?)`, `getTopScores(id, { periodKey, limit }?)`, `getPlayerRank(id, periodKey?)`. Without a capability, these return false, an empty array, and null respectively. |
+| `multiplayer` | `createRoom(options?)`, `joinRoom(codeOrRoomId)`, `quickMatch(options?)`, and `listRooms()`. When unavailable, the first three return null and `listRooms()` returns an empty array. |
+
+### Multiplayer
+
+```ts
+const invite = await jumby.share.getParam("room");
+const room = invite
+  ? await jumby.multiplayer.joinRoom(invite)
+  : await jumby.multiplayer.createRoom({ maxPlayers: 2, metadata: { mode: "duel" } });
+
+if (room) {
+  console.log(room.shareUrl); // Share this invite or give the other player room.code.
+  room.onMessage((event, payload, fromPlayerId) => console.log(event, payload, fromPlayerId));
+  room.onHostChange((hostId, amIHost) => console.log(hostId, amIHost));
+  room.setPlayerState({ ready: true });
+  if (room.isHost) room.setState({ phase: "waiting" });
+}
+```
+
+Rooms are private by default, with four seats by default and at most 16. Pass `isPublic: true` to make a room discoverable while it still has space. `quickMatch({ maxPlayers?, metadata? })` joins an open public room or creates one; `mode` is shorthand for `metadata.mode`. `listRooms()` returns an array of open public rooms with their IDs, codes, occupancy, capacity, and metadata (an empty object when none was set).
+
+Room properties include `id`, `code`, `shareUrl`, `selfId`, `isHost`, `players`, and `state`. Use `send(event, payload)` to broadcast to other players, `sendTo(playerId, event, payload)` to target one, and `setState(patch)` / `setPlayerState(patch)` for shallow JSON updates. `lock()` stops new players from joining. `onMessage`, `onStateChange`, `onPlayersChange`, `onHostChange`, and `onDisconnect` return unsubscribe functions. Allow for host changes when running authoritative gameplay.
+
+In the shell, room entry resolves after the direct WebSocket's welcome. The SDK pings the connection and retries temporary disconnects with backoff using the same ticket for up to ten seconds. `onDisconnect(reason)` reports the start of an outage; actions during an outage throw rather than queue. After reconnect, the room refreshes its snapshots and notifies state and player subscribers. Server errors on an open room and terminal reconnect failures emit `game.error`. Call `room.leave()` or `jumby.dispose()` to stop reconnecting and release resources.
+
+For local development, open two top-level browser tabs on the same localhost origin and initialize both with the same game ID. Create in one and join by code or invite in the other. The browser's `BroadcastChannel` provides local rooms and host handoff on leave or navigation, without a backend. It is a development mock, not a production transport.
 
 ### Saves and economy
 

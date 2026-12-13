@@ -78,6 +78,9 @@ export interface MultiplayerRoomListing {
   metadata: MultiplayerState;
 }
 
+type MultiplayerWireRoomListing = MultiplayerRoomListing |
+  (Omit<MultiplayerRoomListing, "id" | "metadata"> & { roomId: string; metadata?: MultiplayerState });
+
 export interface MultiplayerPlayer {
   readonly id: string;
   readonly displayName: string;
@@ -153,7 +156,7 @@ export interface BridgeOperations {
   "multiplayer.createRoom": { params: MultiplayerCreateRoomOptions; result: MultiplayerRoomTicket };
   "multiplayer.joinRoom": { params: { codeOrRoomId: string }; result: MultiplayerRoomTicket };
   "multiplayer.quickMatch": { params: MultiplayerMatchOptions; result: MultiplayerRoomTicket };
-  "multiplayer.listRooms": { params: null; result: { rooms: MultiplayerRoomListing[] } };
+  "multiplayer.listRooms": { params: null; result: { rooms: MultiplayerWireRoomListing[] } };
 }
 
 export type BridgeMethod = keyof BridgeOperations;
@@ -381,11 +384,12 @@ function isMultiplayerRoomTicket(value: unknown): value is MultiplayerRoomTicket
     isNonemptyString(value.playerId);
 }
 
-function isMultiplayerRoomListing(value: unknown): value is MultiplayerRoomListing {
-  return isRecord(value) && isNonemptyString(value.id) && isNonemptyString(value.code) &&
+function isMultiplayerRoomListing(value: unknown): value is MultiplayerWireRoomListing {
+  return isRecord(value) && isNonemptyString(value.code) &&
     isMaxPlayers(value.maxPlayers) && typeof value.playerCount === "number" &&
     Number.isSafeInteger(value.playerCount) && value.playerCount >= 0 && value.playerCount <= value.maxPlayers &&
-    isMultiplayerState(value.metadata);
+    (isNonemptyString(value.id) && isMultiplayerState(value.metadata) ||
+      isNonemptyString(value.roomId) && (value.metadata === undefined || isMultiplayerState(value.metadata)));
 }
 
 function isMultiplayerPlayer(value: unknown): value is MultiplayerPlayer {

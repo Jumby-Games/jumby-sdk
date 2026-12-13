@@ -132,6 +132,10 @@ describe("multiplayer in the shell", () => {
     expect(lastRequest()).toMatchObject({ method: "multiplayer.listRooms", params: null });
     reply("multiplayer.listRooms", { rooms: [listing] });
     await expect(list).resolves.toEqual([listing]);
+    const deployedList = sdk.multiplayer.listRooms();
+    const { id: roomId, metadata, ...fields } = listing;
+    reply("multiplayer.listRooms", { rooms: [{ ...fields, roomId }, { ...fields, roomId, metadata }] });
+    await expect(deployedList).resolves.toEqual([{ ...listing, metadata: {} }, listing]);
     const create = { maxPlayers: 2, isPublic: true, metadata: { map: "arena" } };
     for (const [promise, method, params] of [
       [() => sdk.multiplayer.createRoom(create), "multiplayer.createRoom", create],

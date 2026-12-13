@@ -111,7 +111,12 @@ export function createMultiplayer(sdk: Jumby, optional: OptionalRequest, reportE
     },
     async listRooms() {
       const gameId = localGame();
-      return gameId ? listLocal(gameId) : (await optional("multiplayer.listRooms", null))?.rooms ?? [];
+      if (gameId) return listLocal(gameId);
+      const result = await optional("multiplayer.listRooms", null);
+      return result?.rooms.map((room) => "roomId" in room ? {
+        id: room.roomId, code: room.code, maxPlayers: room.maxPlayers,
+        playerCount: room.playerCount, metadata: room.metadata ?? {},
+      } : room) ?? [];
     },
   };
   return {

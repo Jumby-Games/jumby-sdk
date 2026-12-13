@@ -16,6 +16,7 @@ const capabilities = [
   "analytics.track", "ads.showCommercial", "ads.showRewarded", "player.login", "player.getProfile",
   "share.createUrl", "share.getParam", "leaderboards.submitScore", "leaderboards.getTopScores",
   "leaderboards.getPlayerRank", "save.get", "save.set", "save.getAll", "save.delete",
+  "multiplayer.listRooms",
 ];
 let signedIn = false;
 const saves = new Map();
@@ -62,6 +63,9 @@ window.addEventListener("message", ({ origin, source, data }) => {
       break;
     case "leaderboards.getPlayerRank":
       result = { rank: 1, score: 8, player: profile };
+      break;
+    case "multiplayer.listRooms":
+      result = { rooms: [{ id: "room-id", code: "K7M4XP", playerCount: 1, maxPlayers: 2, metadata: {} }] };
       break;
     case "save.get":
       result = saves.has(params.key) ? { found: true, ...saves.get(params.key) } : { found: false };
@@ -196,6 +200,7 @@ for (const format of ["ESM", "IIFE"]) {
         submitted: await sdk.leaderboards.submitScore("level", 8, "weekly"),
         top: await sdk.leaderboards.getTopScores("level", { periodKey: "weekly", limit: 5 }),
         rank: await sdk.leaderboards.getPlayerRank("level", "weekly"), profile: await sdk.player.getProfile(),
+        rooms: await sdk.multiplayer.listRooms(),
         singleton: formatCheck(),
       };
       function formatCheck() { return !window.JumbySDK || (sdk === window.JumbySDK.jumby && typeof window.JumbySDK.Jumby === "function"); }
@@ -205,6 +210,7 @@ for (const format of ["ESM", "IIFE"]) {
       scroll: [true, true, true, false], starts: ["commercial", "rewarded"],
       commercial: { completed: true }, rewarded: { completed: true }, values: { score: 10 }, saved: 10, afterDelete: {},
       invite: "friend", share: `${host.origin}/?invite=new`, submitted: true, top: [rank], rank, profile: null, singleton: true,
+      rooms: [{ id: "room-id", code: "K7M4XP", playerCount: 1, maxPlayers: 2, metadata: {} }],
     });
     const received = await page.evaluate(() => window.received);
     expect(received.filter(({ type }) => type === "sdk.lifecycle").map(({ event }) => event)).toEqual([
@@ -226,3 +232,34 @@ for (const format of ["ESM", "IIFE"]) {
     expect(errors).toEqual([]);
   });
 }
+
+test("standalone multiplayer syncs two tabs and transfers the room when the host navigates away", async ({ page, context }) => {
+  const guest = await context.newPage();
+  await Promise.all([page, guest].map(async (tab) => {
+    await tab.goto(`${game.origin}/game`);
+    await tab.waitForFunction(() => window.connected);
+  }));
+  const invite = await page.evaluate(async () => {
+    window.room = await sdk.multiplayer.createRoom({ maxPlayers: 2, isPublic: true });
+    return { id: room.id, code: room.code, url: room.shareUrl, hostId: room.selfId };
+  });
+  await guest.goto(invite.url);
+  await guest.waitForFunction(() => window.connected);
+  const joined = await guest.evaluate(async () => {
+    const code = await sdk.share.getParam("room");
+    window.room = await sdk.multiplayer.joinRoom(code);
+    window.incoming = [];
+    room.onMessage((...message) => incoming.push(message));
+    return { id: room.id, code: room.code, isHost: room.isHost };
+  });
+  expect(joined).toEqual({ id: invite.id, code: invite.code, isHost: false });
+  await page.evaluate(() => {
+    room.send("start", null);
+    room.setState({ turn: 1 });
+  });
+  await expect.poll(() => guest.evaluate(() => ({ messages: incoming, state: room.state })))
+    .toEqual({ messages: [["start", null, invite.hostId]], state: { turn: 1 } });
+  await page.goto("about:blank");
+  await expect.poll(() => guest.evaluate(() => ({ isHost: room.isHost, count: room.players.length, state: room.state })))
+    .toEqual({ isHost: true, count: 1, state: { turn: 1 } });
+});

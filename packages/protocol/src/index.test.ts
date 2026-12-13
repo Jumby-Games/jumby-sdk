@@ -3,6 +3,8 @@ import {
   BRIDGE_CHANNEL,
   PROTOCOL_VERSION,
   isGameToShellMessage,
+  isMultiplayerClientFrame,
+  isMultiplayerServerFrame,
   isProtocolCompatible,
   isSdkCompatible,
   isShellToGameMessage,
@@ -12,6 +14,77 @@ const envelope = { channel: BRIDGE_CHANNEL, protocolVersion: PROTOCOL_VERSION };
 const initialize = { ...envelope, type: "sdk.initialize", requestId: "init", gameId: "g", sdkVersion: "1.0.0" };
 const session = { gameId: "g", sessionId: "s", player: { id: "p" } };
 const initialized = { ...envelope, type: "shell.initialize.result", requestId: "init", ok: true, session, capabilities: ["save.get"] };
+
+describe("multiplayer protocol", () => {
+  it("validates room requests and the corresponding bridge results", () => {
+    const request = { ...envelope, type: "sdk.request", requestId: "r", sessionId: "s" };
+    const response = { ...request, type: "shell.response", ok: true };
+    const ticket = {
+      roomId: "room-id", code: "K7M4XP", wsUrl: "wss://multiplayer.example/room?version=1",
+      token: "ticket", shareUrl: "https://jumby.gg/play/game?room=K7M4XP", playerId: "p",
+    };
+    const params = { maxPlayers: 16, metadata: { mode: "duel" } };
+    for (const [method, entry] of [
+      ["multiplayer.createRoom", { ...params, isPublic: true }],
+      ["multiplayer.joinRoom", { codeOrRoomId: ticket.code }],
+      ["multiplayer.quickMatch", params],
+    ]) {
+      expect(isGameToShellMessage({ ...request, method, params: entry })).toBe(true);
+      expect(isShellToGameMessage({ ...response, method, result: ticket })).toBe(true);
+      for (const invalid of [
+        { wsUrl: "https://multiplayer.example" }, { wsUrl: "wss://user:pass@multiplayer.example" },
+        { wsUrl: "wss://multiplayer.example#fragment" }, { token: "" }, { shareUrl: "javascript:void(0)" }, { playerId: 1 },
+      ]) expect(isShellToGameMessage({ ...response, method, result: { ...ticket, ...invalid } })).toBe(false);
+    }
+    for (const invalid of [{ maxPlayers: 0 }, { maxPlayers: 17 }, { maxPlayers: 1.5 }, { isPublic: "yes" }, { metadata: [] }]) {
+      expect(isGameToShellMessage({ ...request, method: "multiplayer.createRoom", params: invalid })).toBe(false);
+    }
+    expect(isGameToShellMessage({ ...request, method: "multiplayer.joinRoom", params: { codeOrRoomId: " " } })).toBe(false);
+    expect(isGameToShellMessage({ ...request, method: "multiplayer.quickMatch", params: { metadata: { score: NaN } } })).toBe(false);
+    expect(isGameToShellMessage({ ...request, method: "multiplayer.listRooms", params: null })).toBe(true);
+    expect(isGameToShellMessage({ ...request, method: "multiplayer.listRooms", params: {} })).toBe(false);
+    const listing = { id: "room-id", code: ticket.code, playerCount: 1, maxPlayers: 2, metadata: {} };
+    const list = (rooms: unknown) => isShellToGameMessage({ ...response, method: "multiplayer.listRooms", result: { rooms } });
+    expect(list([listing])).toBe(true);
+    expect(list([{ ...listing, playerCount: 3 }])).toBe(false);
+    expect(list([{ ...listing, metadata: undefined }])).toBe(false);
+    expect(list(new Array(1))).toBe(false);
+    expect(list([ticket])).toBe(false);
+  });
+
+  it("validates direct frames in each direction", () => {
+    const player = { id: "p", displayName: "Pat", avatarUrl: null, isHost: true, state: { ready: true } };
+    const welcome = { type: "welcome", roomId: "r", code: "K7M4XP", hostId: "p", selfId: "p", players: [player], state: {} };
+    for (const frame of [
+      { type: "send", event: "move", payload: [1, null] },
+      { type: "send", event: "move", payload: true, targetId: "p" },
+      { type: "set_state", patch: { phase: "playing" } },
+      { type: "set_player_state", patch: { ready: true } },
+      { type: "lock" },
+      { type: "ping" },
+    ]) {
+      expect(isMultiplayerClientFrame(frame)).toBe(true);
+      expect(isMultiplayerServerFrame(frame)).toBe(false);
+    }
+    for (const frame of [
+      welcome, { type: "message", event: "hit", payload: null, fromId: "p" },
+      { type: "state_changed", state: {}, patch: {} }, { type: "players_changed", players: [player] },
+      { type: "host_changed", hostId: "p" }, { type: "error", code: "DENIED", message: "Denied" }, { type: "pong" },
+    ]) {
+      expect(isMultiplayerServerFrame(frame)).toBe(true);
+      expect(isMultiplayerClientFrame(frame)).toBe(false);
+    }
+    for (const invalid of [
+      { type: "send", event: "move" }, { type: "send", event: "", payload: {} },
+      { type: "send", event: "move", targetId: null, payload: {} }, { type: "set_state", patch: [] },
+    ]) expect(isMultiplayerClientFrame(invalid)).toBe(false);
+    for (const invalid of [
+      { ...welcome, selfId: 1 }, { ...welcome, players: [{ ...player, isHost: 1 }] },
+      { ...welcome, players: new Array(1) }, { ...welcome, state: { phase: Infinity } },
+      { type: "state_changed", state: {}, patch: null }, { type: "host_changed" }, { type: "error", code: "DENIED" },
+    ]) expect(isMultiplayerServerFrame(invalid)).toBe(false);
+  });
+});
 
 describe("bridge versioning", () => {
   it("accepts only wire v1 and SDK releases in the supported major", () => {

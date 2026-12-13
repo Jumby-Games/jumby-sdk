@@ -22,6 +22,10 @@ export type { GameLifecycleEvent, SessionContext } from "@jumby/protocol";
 export { JumbyError } from "./error";
 export type { SaveOptions } from "./save";
 export type { EconomyState, PurchaseItemOptions } from "./economy";
+export type {
+  Multiplayer, MultiplayerCreateRoomOptions, MultiplayerPlayer, MultiplayerQuickMatchOptions, MultiplayerRoom,
+  MultiplayerRoomListing, MultiplayerState,
+} from "./multiplayer";
 export const SDK_VERSION = version;
 export const DEFAULT_SHELL_ORIGIN = "https://jumby.gg";
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -94,7 +98,7 @@ export class Jumby {
   #muted?: boolean;
   #shellPaused = false;
   readonly #lifecycle = new Lifecycle();
-  readonly #modules = createModules(this);
+  readonly #modules = createModules(this, (error) => this.#dispatch({ type: "game.error", error }));
   readonly save = this.#modules.save;
   readonly economy = this.#modules.economy;
   readonly analytics = this.#modules.analytics;
@@ -102,6 +106,7 @@ export class Jumby {
   readonly player = this.#modules.player;
   readonly share = this.#modules.share;
   readonly leaderboards = this.#modules.leaderboards;
+  readonly multiplayer = this.#modules.multiplayer;
 
   get mode(): "shell" | "standalone" | undefined {
     return this.#session ? (this.#connection ? "shell" : "standalone") : undefined;
@@ -281,6 +286,7 @@ export class Jumby {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#modules.dispose();
     const error = new JumbyError("DISPOSED", "This SDK instance has been disposed.");
     this.#handshake?.reject(error);
     for (const request of this.#pending.values()) request.reject(error);

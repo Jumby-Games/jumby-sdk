@@ -50,6 +50,58 @@ export interface LeaderboardQuery {
   periodKey?: string;
 }
 
+export type MultiplayerState = Record<string, JsonValue>;
+
+export interface MultiplayerMatchOptions {
+  maxPlayers?: number;
+  metadata?: MultiplayerState;
+}
+
+export interface MultiplayerCreateRoomOptions extends MultiplayerMatchOptions {
+  isPublic?: boolean;
+}
+
+export interface MultiplayerRoomTicket {
+  roomId: string;
+  code: string;
+  wsUrl: string;
+  token: string;
+  shareUrl: string;
+  playerId: string;
+}
+
+export interface MultiplayerRoomListing {
+  id: string;
+  code: string;
+  playerCount: number;
+  maxPlayers: number;
+  metadata: MultiplayerState;
+}
+
+export interface MultiplayerPlayer {
+  readonly id: string;
+  readonly displayName: string;
+  readonly avatarUrl: string | null;
+  readonly isHost: boolean;
+  readonly state: Readonly<MultiplayerState>;
+}
+
+export type MultiplayerClientFrame =
+  | { type: "send"; event: string; payload: JsonValue; targetId?: string }
+  | { type: "set_state"; patch: MultiplayerState }
+  | { type: "set_player_state"; patch: MultiplayerState }
+  | { type: "lock" }
+  | { type: "ping" };
+
+export type MultiplayerServerFrame =
+  | { type: "welcome"; roomId: string; code: string; selfId: string; hostId: string; players: MultiplayerPlayer[]; state: MultiplayerState }
+  | { type: "message"; event: string; payload: JsonValue; fromId: string }
+  | { type: "state_changed"; state: MultiplayerState; patch: MultiplayerState }
+  | { type: "players_changed"; players: MultiplayerPlayer[] }
+  | { type: "host_changed"; hostId: string }
+  | ({ type: "error" } & BridgeError)
+  | { type: "pong" };
+
 type GameSignal =
   | "game.loadingStart"
   | "game.loadingFinished"
@@ -98,6 +150,10 @@ export interface BridgeOperations {
   "leaderboards.submitScore": { params: LeaderboardQuery & { score: number }; result: null };
   "leaderboards.getTopScores": { params: LeaderboardQuery & { limit?: number }; result: LeaderboardEntry[] };
   "leaderboards.getPlayerRank": { params: LeaderboardQuery; result: LeaderboardEntry | null };
+  "multiplayer.createRoom": { params: MultiplayerCreateRoomOptions; result: MultiplayerRoomTicket };
+  "multiplayer.joinRoom": { params: { codeOrRoomId: string }; result: MultiplayerRoomTicket };
+  "multiplayer.quickMatch": { params: MultiplayerMatchOptions; result: MultiplayerRoomTicket };
+  "multiplayer.listRooms": { params: null; result: { rooms: MultiplayerRoomListing[] } };
 }
 
 export type BridgeMethod = keyof BridgeOperations;
@@ -262,6 +318,7 @@ const methods = {
   "save.get": true, "save.set": true, "save.delete": true, "save.getAll": true,
   "player.login": true, "player.getProfile": true, "share.createUrl": true, "share.getParam": true,
   "leaderboards.submitScore": true, "leaderboards.getTopScores": true, "leaderboards.getPlayerRank": true,
+  "multiplayer.createRoom": true, "multiplayer.joinRoom": true, "multiplayer.quickMatch": true, "multiplayer.listRooms": true,
 } satisfies Record<BridgeMethod, true>;
 
 function isBridgeMethod(value: unknown): value is BridgeMethod {
@@ -290,6 +347,93 @@ function isLeaderboardQuery(value: unknown): value is Record<string, unknown> & 
     (value.periodKey === undefined || isNonemptyString(value.periodKey));
 }
 
+function isMultiplayerState(value: unknown): value is MultiplayerState {
+  return isRecord(value) && isJsonValue(value);
+}
+
+function isMaxPlayers(value: unknown): value is number {
+  return isSchemaVersion(value) && value <= 16;
+}
+
+export function isMultiplayerMatchOptions(value: unknown): value is MultiplayerMatchOptions {
+  return isRecord(value) && (value.maxPlayers === undefined || isMaxPlayers(value.maxPlayers)) &&
+    (value.metadata === undefined || isMultiplayerState(value.metadata));
+}
+
+export function isMultiplayerCreateRoomOptions(value: unknown): value is MultiplayerCreateRoomOptions {
+  return isRecord(value) && isMultiplayerMatchOptions(value) &&
+    (value.isPublic === undefined || typeof value.isPublic === "boolean");
+}
+
+function isWebSocketUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "wss:" || url.protocol === "ws:") && !url.username && !url.password && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
+function isMultiplayerRoomTicket(value: unknown): value is MultiplayerRoomTicket {
+  return isRecord(value) && isNonemptyString(value.roomId) && isNonemptyString(value.code) &&
+    isWebSocketUrl(value.wsUrl) && isNonemptyString(value.token) && isHttpUrl(value.shareUrl) &&
+    isNonemptyString(value.playerId);
+}
+
+function isMultiplayerRoomListing(value: unknown): value is MultiplayerRoomListing {
+  return isRecord(value) && isNonemptyString(value.id) && isNonemptyString(value.code) &&
+    isMaxPlayers(value.maxPlayers) && typeof value.playerCount === "number" &&
+    Number.isSafeInteger(value.playerCount) && value.playerCount >= 0 && value.playerCount <= value.maxPlayers &&
+    isMultiplayerState(value.metadata);
+}
+
+function isMultiplayerPlayer(value: unknown): value is MultiplayerPlayer {
+  return isRecord(value) && isNonemptyString(value.id) && typeof value.displayName === "string" &&
+    (value.avatarUrl === null || isHttpUrl(value.avatarUrl)) && typeof value.isHost === "boolean" &&
+    isMultiplayerState(value.state);
+}
+
+export function isMultiplayerClientFrame(value: unknown): value is MultiplayerClientFrame {
+  if (!isRecord(value)) return false;
+  switch (value.type) {
+    case "send":
+      return isNonemptyString(value.event) && isJsonValue(value.payload) &&
+        (value.targetId === undefined || isNonemptyString(value.targetId));
+    case "set_state":
+    case "set_player_state":
+      return isMultiplayerState(value.patch);
+    case "lock":
+    case "ping":
+      return true;
+    default:
+      return false;
+  }
+}
+
+export function isMultiplayerServerFrame(value: unknown): value is MultiplayerServerFrame {
+  if (!isRecord(value)) return false;
+  switch (value.type) {
+    case "welcome":
+      return isNonemptyString(value.roomId) && isNonemptyString(value.code) && isNonemptyString(value.selfId) &&
+        isNonemptyString(value.hostId) && isDenseArray(value.players, isMultiplayerPlayer) && isMultiplayerState(value.state);
+    case "message":
+      return isNonemptyString(value.event) && isJsonValue(value.payload) && isNonemptyString(value.fromId);
+    case "state_changed":
+      return isMultiplayerState(value.state) && isMultiplayerState(value.patch);
+    case "players_changed":
+      return isDenseArray(value.players, isMultiplayerPlayer);
+    case "host_changed":
+      return isNonemptyString(value.hostId);
+    case "error":
+      return isBridgeError(value);
+    case "pong":
+      return true;
+    default:
+      return false;
+  }
+}
+
 function isRequestParams(method: BridgeMethod, value: unknown): boolean {
   switch (method) {
     case "analytics.track":
@@ -301,6 +445,7 @@ function isRequestParams(method: BridgeMethod, value: unknown): boolean {
     case "save.getAll":
     case "player.login":
     case "player.getProfile":
+    case "multiplayer.listRooms":
       return value === null;
     case "save.get":
     case "save.delete":
@@ -318,6 +463,12 @@ function isRequestParams(method: BridgeMethod, value: unknown): boolean {
       return isLeaderboardQuery(value) && (value.limit === undefined || isSchemaVersion(value.limit));
     case "leaderboards.getPlayerRank":
       return isLeaderboardQuery(value);
+    case "multiplayer.createRoom":
+      return isMultiplayerCreateRoomOptions(value);
+    case "multiplayer.joinRoom":
+      return isRecord(value) && isNonemptyString(value.codeOrRoomId);
+    case "multiplayer.quickMatch":
+      return isMultiplayerMatchOptions(value);
   }
 }
 
@@ -348,6 +499,12 @@ function isResponseResult(method: BridgeMethod, value: unknown): boolean {
       return isDenseArray(value, isLeaderboardEntry);
     case "leaderboards.getPlayerRank":
       return value === null || isLeaderboardEntry(value);
+    case "multiplayer.createRoom":
+    case "multiplayer.joinRoom":
+    case "multiplayer.quickMatch":
+      return isMultiplayerRoomTicket(value);
+    case "multiplayer.listRooms":
+      return isRecord(value) && isDenseArray(value.rooms, isMultiplayerRoomListing);
   }
 }
 

@@ -26,6 +26,12 @@ Every message has `channel: BRIDGE_CHANNEL` (`"jumby"`) and `protocolVersion: PR
 
 Return an opaque per-game identifier via `PlayerProfile.playerId`, not a global user identifier. After successful login, the SDK reloads the game and will handshake again. Return `UNAVAILABLE` or `NOT_IMPLEMENTED` for optional operations the shell cannot service, and use distinct errors for rejected or invalid requests.
 
+### Multiplayer bridge and WebSocket
+
+Grant `multiplayer.createRoom`, `multiplayer.joinRoom`, `multiplayer.quickMatch`, and `multiplayer.listRooms` as separate capabilities. Create accepts `{ maxPlayers?, isPublic?, metadata? }`, join accepts `{ codeOrRoomId }`, and quick match accepts `{ maxPlayers?, metadata? }`. Each returns a `MultiplayerRoomTicket`: `{ roomId, code, wsUrl, token, shareUrl, playerId }`. List takes `null` and returns `{ rooms: MultiplayerRoomListing[] }`.
+
+The SDK connects directly to the ticket's `wsUrl` with `token` as a query parameter. `MultiplayerClientFrame` and `MultiplayerServerFrame` describe the direct JSON frames; `isMultiplayerClientFrame` and `isMultiplayerServerFrame` validate them at runtime. These frames do not use a bridge envelope. The service authorizes each ticket and enforces game isolation, presence, and room limits.
+
 ## Shell integration
 
 1. Configure the exact trusted **game** origin and bind the embed to the expected iframe window and game ID. Reject a message unless `event.origin` matches the configured origin and `event.source === iframe.contentWindow` before validating its data. Send with the exact origin, never `"*"`. The game SDK independently checks the parent **shell** origin and sender.

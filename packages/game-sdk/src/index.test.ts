@@ -165,6 +165,42 @@ describe("Jumby in an embedded game", () => {
     expect(post).toHaveBeenCalledTimes(4);
   });
 
+  it("reports loading lifecycle events before and after ready and rejects invalid progress", async () => {
+    await connect();
+    const loadingStart = vi.fn();
+    const loadingProgress = vi.fn();
+    const loadingFinished = vi.fn();
+    sdk.on("game.loadingStart", loadingStart);
+    sdk.on("game.loadingProgress", loadingProgress);
+    sdk.on("game.loadingFinished", loadingFinished);
+
+    sdk.loadingStart();
+    expect(post).toHaveBeenLastCalledWith({ ...envelope, type: "sdk.lifecycle", sessionId, event: { type: "game.loadingStart" } }, origin);
+    sdk.loadingProgress(0);
+    sdk.loadingProgress(0.5);
+    expect(post).toHaveBeenLastCalledWith({ ...envelope, type: "sdk.lifecycle", sessionId, event: { type: "game.loadingProgress", progress: 0.5 } }, origin);
+    expect(() => sdk.loadingProgress(1.5)).toThrow(expect.objectContaining({ code: "INVALID_MESSAGE" }));
+    expect(() => sdk.loadingProgress(-0.1)).toThrow(expect.objectContaining({ code: "INVALID_MESSAGE" }));
+    expect(() => sdk.loadingProgress(Number.NaN)).toThrow(expect.objectContaining({ code: "INVALID_MESSAGE" }));
+    sdk.loadingProgress(1);
+    sdk.loadingFinished();
+    expect(post).toHaveBeenLastCalledWith({ ...envelope, type: "sdk.lifecycle", sessionId, event: { type: "game.loadingFinished" } }, origin);
+
+    // Instant handoff: ready() followed by a custom loader cycle before start()
+    sdk.ready();
+    sdk.loadingStart();
+    sdk.loadingProgress(0.75);
+    sdk.loadingFinished();
+    sdk.start();
+
+    expect(loadingStart).toHaveBeenCalledTimes(2);
+    expect(loadingProgress).toHaveBeenNthCalledWith(1, { type: "game.loadingProgress", progress: 0 });
+    expect(loadingProgress).toHaveBeenNthCalledWith(2, { type: "game.loadingProgress", progress: 0.5 });
+    expect(loadingProgress).toHaveBeenNthCalledWith(3, { type: "game.loadingProgress", progress: 1 });
+    expect(loadingProgress).toHaveBeenNthCalledWith(4, { type: "game.loadingProgress", progress: 0.75 });
+    expect(loadingFinished).toHaveBeenCalledTimes(2);
+  });
+
   it("gates feature requests and checks response request ID, session, method, and schema", async () => {
     await connect();
     await expect(sdk.request("save.set", { key: "score", value: 42 })).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });

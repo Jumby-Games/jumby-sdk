@@ -16,7 +16,7 @@ Every message has `channel: BRIDGE_CHANNEL` (`"jumby"`) and `protocolVersion: PR
 | --- | --- | --- |
 | Game → shell | `sdk.initialize` | Send a request ID, game ID, and installed SDK version. |
 | Shell → game | `shell.initialize.result` | Echo the request ID and return the authorized session and capability names, or an error. |
-| Game → shell | `sdk.lifecycle` | Report ready, start, pause, resume, over, restart, or error for the session. |
+| Game → shell | `sdk.lifecycle` | Report loading (`loadingStart`, `loadingProgress` in `0..1`, `loadingFinished`), ready, start, pause, resume, over, restart, or error for the session. |
 | Shell → game | `shell.lifecycle` | Send pause, resume, error, or `game.audioMute` with a boolean `muted`. |
 | Game → shell | `sdk.request` | Invoke a feature method with a request ID and session ID. |
 | Shell → game | `shell.response` | Echo request ID, session ID, and method; return a typed result or error. |

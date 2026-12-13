@@ -2,9 +2,10 @@ import type { GameLifecycleEvent } from "@jumby/protocol";
 import { JumbyError } from "./error";
 
 type State = "loading" | "ready" | "running" | "paused" | "over";
-type Signal = Exclude<GameLifecycleEvent["type"], "game.error">;
+type LoadState = "idle" | "loading";
+type RunSignal = "game.ready" | "game.start" | "game.pause" | "game.resume" | "game.over" | "game.restart";
 
-const transitions: Record<Signal, Partial<Record<State, State>>> = {
+const transitions: Record<RunSignal, Partial<Record<State, State>>> = {
   "game.ready": { loading: "ready" },
   "game.start": { ready: "running" },
   "game.pause": { running: "paused" },
@@ -15,9 +16,36 @@ const transitions: Record<Signal, Partial<Record<State, State>>> = {
 
 export class Lifecycle {
   #state: State = "loading";
+  #loadState: LoadState = "idle";
   #last?: GameLifecycleEvent["type"];
 
   advance(event: GameLifecycleEvent, send: () => void): void {
+    if (event.type === "game.loadingStart") {
+      if (this.#loadState !== "idle") {
+        throw new JumbyError("INVALID_LIFECYCLE", "Cannot report game.loadingStart while already loading.");
+      }
+      send();
+      this.#loadState = "loading";
+      this.#last = event.type;
+      return;
+    }
+    if (event.type === "game.loadingProgress") {
+      if (this.#loadState !== "loading") {
+        throw new JumbyError("INVALID_LIFECYCLE", "Cannot report game.loadingProgress when not loading.");
+      }
+      send();
+      this.#last = event.type;
+      return;
+    }
+    if (event.type === "game.loadingFinished") {
+      if (this.#loadState !== "loading") {
+        throw new JumbyError("INVALID_LIFECYCLE", "Cannot report game.loadingFinished when not loading.");
+      }
+      send();
+      this.#loadState = "idle";
+      this.#last = event.type;
+      return;
+    }
     const next = event.type === "game.error" ? this.#state : transitions[event.type][this.#state];
     if (!next || this.#last === event.type) {
       throw new JumbyError("INVALID_LIFECYCLE", `Cannot report ${event.type} in the ${this.#state} state.`);

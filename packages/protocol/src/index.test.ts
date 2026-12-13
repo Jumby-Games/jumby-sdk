@@ -43,11 +43,26 @@ describe("directional runtime validators", () => {
 
   it("accepts all game lifecycle events and restricts shell lifecycle messages", () => {
     const outgoing = { ...envelope, type: "sdk.lifecycle", sessionId: "s" };
-    for (const type of ["game.ready", "game.start", "game.pause", "game.resume", "game.over", "game.restart"]) {
+    for (const type of [
+      "game.loadingStart", "game.loadingFinished", "game.ready", "game.start", "game.pause", "game.resume", "game.over", "game.restart",
+    ]) {
       expect(isGameToShellMessage({ ...outgoing, event: { type } })).toBe(true);
     }
+    for (const progress of [0, 0.25, 1]) {
+      expect(isGameToShellMessage({ ...outgoing, event: { type: "game.loadingProgress", progress } })).toBe(true);
+    }
+    for (const progress of [-0.01, 1.01, NaN, Infinity, -Infinity, "0.5", null, undefined]) {
+      expect(isGameToShellMessage({ ...outgoing, event: { type: "game.loadingProgress", progress } })).toBe(false);
+    }
     const incoming = { ...outgoing, type: "shell.lifecycle" };
-    expect(isShellToGameMessage({ ...incoming, event: { type: "game.ready" } })).toBe(false);
+    for (const event of [
+      { type: "game.loadingStart" },
+      { type: "game.loadingProgress", progress: 0.5 },
+      { type: "game.loadingFinished" },
+      { type: "game.ready" },
+    ]) {
+      expect(isShellToGameMessage({ ...incoming, event })).toBe(false);
+    }
     expect(isShellToGameMessage({ ...incoming, event: { type: "game.pause" } })).toBe(true);
     expect(isShellToGameMessage({ ...incoming, event: { type: "game.resume" } })).toBe(true);
     const error = { type: "game.error", error: { code: "FAILED", message: "The runtime failed" } };

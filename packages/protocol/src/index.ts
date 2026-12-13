@@ -50,10 +50,19 @@ export interface LeaderboardQuery {
   periodKey?: string;
 }
 
-type GameSignal = "game.ready" | "game.start" | "game.pause" | "game.resume" | "game.over" | "game.restart";
+type GameSignal =
+  | "game.loadingStart"
+  | "game.loadingFinished"
+  | "game.ready"
+  | "game.start"
+  | "game.pause"
+  | "game.resume"
+  | "game.over"
+  | "game.restart";
 
 export type GameLifecycleEvent =
   | { [Type in GameSignal]: { type: Type } }[GameSignal]
+  | { type: "game.loadingProgress"; progress: number }
   | { type: "game.error"; error: BridgeError };
 
 export type ShellLifecycleEvent = Extract<GameLifecycleEvent, { type: "game.pause" | "game.resume" | "game.error" }>;
@@ -191,9 +200,15 @@ function isPlayerProfile(value: unknown): value is PlayerProfile {
     (value.avatarUrl === null || isHttpUrl(value.avatarUrl));
 }
 
+function isUnitInterval(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
 export function isGameLifecycleEvent(value: unknown): value is GameLifecycleEvent {
   if (!isRecord(value)) return false;
   switch (value.type) {
+    case "game.loadingStart":
+    case "game.loadingFinished":
     case "game.ready":
     case "game.start":
     case "game.pause":
@@ -201,6 +216,8 @@ export function isGameLifecycleEvent(value: unknown): value is GameLifecycleEven
     case "game.over":
     case "game.restart":
       return true;
+    case "game.loadingProgress":
+      return isUnitInterval(value.progress);
     case "game.error":
       return isBridgeError(value.error);
     default:

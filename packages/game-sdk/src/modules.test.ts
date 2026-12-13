@@ -34,6 +34,37 @@ describe("standalone SDK", () => {
     sdk.resume();
   });
 
+  it("tracks loading lifecycle independently of run state and enforces load-state transitions", async () => {
+    const sdk = await local("loading-lifecycle");
+    expect(() => sdk.loadingProgress(0.5)).toThrow(expect.objectContaining({ code: "INVALID_LIFECYCLE" }));
+    expect(() => sdk.loadingFinished()).toThrow(expect.objectContaining({ code: "INVALID_LIFECYCLE" }));
+
+    sdk.loadingStart();
+    expect(() => sdk.loadingStart()).toThrow(expect.objectContaining({ code: "INVALID_LIFECYCLE" }));
+    sdk.loadingProgress(0);
+    sdk.loadingProgress(0.4);
+    sdk.loadingProgress(0.4);
+    sdk.loadingProgress(1);
+    expect(() => sdk.loadingProgress(1.1)).toThrow(expect.objectContaining({ code: "INVALID_MESSAGE" }));
+    sdk.loadingFinished();
+    expect(() => sdk.loadingFinished()).toThrow(expect.objectContaining({ code: "INVALID_LIFECYCLE" }));
+    expect(() => sdk.loadingProgress(0.5)).toThrow(expect.objectContaining({ code: "INVALID_LIFECYCLE" }));
+
+    // Early ready() for custom loader, plus mid-game level load after start()
+    sdk.ready();
+    sdk.loadingStart();
+    sdk.loadingProgress(0.5);
+    sdk.loadingFinished();
+    sdk.start();
+    sdk.loadingStart();
+    sdk.loadingProgress(1);
+    sdk.loadingFinished();
+    sdk.pause();
+    sdk.loadingStart();
+    sdk.loadingFinished();
+    sdk.resume();
+  });
+
   it("fails open without optional shell features", async () => {
     const sdk = await local("features");
     await expect(sdk.analytics.track("anything")).resolves.toBeUndefined();

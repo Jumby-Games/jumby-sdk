@@ -23,6 +23,10 @@ export { JumbyError } from "./error";
 export type { SaveOptions } from "./save";
 export type { EconomyState, PurchaseItemOptions } from "./economy";
 export type {
+  DailyStreak, LevelDefinition, LevelMetricDirection, LevelMetrics, LevelMode, LevelRecord, LevelRewardedOptions,
+  Levels, LevelsOptions, LevelStatus,
+} from "./levels";
+export type {
   Multiplayer, MultiplayerCreateRoomOptions, MultiplayerPlayer, MultiplayerQuickMatchOptions, MultiplayerRoom,
   MultiplayerRoomListing, MultiplayerState,
 } from "./multiplayer";
@@ -101,6 +105,7 @@ export class Jumby {
   readonly #modules = createModules(this, (error) => this.#dispatch({ type: "game.error", error }));
   readonly save = this.#modules.save;
   readonly economy = this.#modules.economy;
+  readonly levels = this.#modules.levels;
   readonly analytics = this.#modules.analytics;
   readonly ads = this.#modules.ads;
   readonly player = this.#modules.player;

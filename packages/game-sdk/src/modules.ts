@@ -2,6 +2,7 @@ import type { BridgeError, BridgeMethod, BridgeOperations, JsonValue, Leaderboar
 import { createEconomy } from "./economy";
 import { JumbyError } from "./error";
 import type { Jumby } from "./index";
+import { createLevels } from "./levels";
 import { createMultiplayer } from "./multiplayer";
 import { createSave } from "./save";
 
@@ -112,6 +113,7 @@ export function createModules(sdk: Jumby, reportError: (error: BridgeError) => v
   const multiplayer = createMultiplayer(sdk, optional, reportError);
   return {
     configureSave: saves.configure, save: saves.api, economy: createEconomy(saves, track), analytics, ads, player, share,
+    levels: createLevels(saves, track, (options) => ads.showRewarded(options)),
     leaderboards, multiplayer: multiplayer.api, dispose: multiplayer.dispose,
   };
 }

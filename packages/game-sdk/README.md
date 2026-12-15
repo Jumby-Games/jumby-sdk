@@ -90,6 +90,8 @@ For local development, open two top-level browser tabs on the same localhost ori
 
 `jumby.save.get(key)`, `set(key, value)`, `delete(key)`, and `getAll()` explicitly access JSON saves; the SDK never patches your existing storage. The cap is 1,000,000 gzip bytes per serialized value. If the shell doesn't offer the full save capability set or reports that saves are unavailable on the first operation, saves use game/player-scoped localStorage, falling back to in-memory storage if blocked or full. Once remote storage is active, an operation failure is reported instead of silently changing stores. Absent keys return undefined. Storage is not synced between browsers in local mode.
 
+In TypeScript, use `await jumby.save.get<number>("best")` to read a save as `number | undefined`. The type argument describes the expected value; it does not validate the stored value at runtime. Without a type argument, the result is `JsonValue | undefined`.
+
 Pass `save: { schemaVersion: 2, migrate(value, from, to) { ... } }` to initialization to migrate older entries when read. Migrations are persisted before returning, and should not call the save API recursively.
 
 `jumby.economy` exposes `getState()`, `setState(state)`, `changeCurrency(currency, delta)`, and `purchaseItem({ itemId, currency, price, quantity? })`. It preserves extra JSON state alongside `currencies`, `items`, and `upgrades` in the reserved `_jumby_economy` key. Purchases return false on insufficient funds; a successful purchase writes the debit and item grant together and then emits analytics. Operations serialize within the same page; this helper is not an authoritative economy or a transaction across tabs/devices.

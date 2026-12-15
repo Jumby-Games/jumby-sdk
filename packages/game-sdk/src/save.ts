@@ -126,9 +126,9 @@ export function createSave(sdk: Jumby) {
     });
   };
   const api = {
-    async get(key: string): Promise<JsonValue | undefined> {
+    async get<T = JsonValue>(key: string): Promise<T | undefined> {
       checkKey(key);
-      return run(async (namespace) => current(namespace, key, await read(namespace, key)));
+      return run(async (namespace) => (await current(namespace, key, await read(namespace, key))) as T | undefined);
     },
     async set(key: string, value: JsonValue): Promise<void> {
       checkKey(key);

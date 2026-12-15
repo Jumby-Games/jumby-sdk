@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { JsonValue } from "@jumby/protocol";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import defaultJumby, { Jumby, jumby } from "./index";
 
 const instances: Jumby[] = [];
@@ -95,6 +96,18 @@ describe("standalone SDK", () => {
     await after.save.delete("progress");
     expect(Object.entries(await after.save.getAll())).toEqual([["__proto__", { level: "safe key" }]]);
     await expect((await local("other")).save.get("progress")).resolves.toBeUndefined();
+  });
+
+  it("returns typed saves and preserves the default JSON type", async () => {
+    const sdk = await local("typed-saves");
+    await sdk.save.set("best", 42);
+    const typed = sdk.save.get<number>("best");
+    const untyped = sdk.save.get("best");
+    expectTypeOf(typed).toEqualTypeOf<Promise<number | undefined>>();
+    expectTypeOf(untyped).toEqualTypeOf<Promise<JsonValue | undefined>>();
+    await expect(typed).resolves.toBe(42);
+    await expect(untyped).resolves.toBe(42);
+    await expect(sdk.save.get<number>("missing")).resolves.toBeUndefined();
   });
 
   it("falls back to memory on inaccessible or full storage", async () => {

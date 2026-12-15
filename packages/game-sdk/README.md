@@ -58,6 +58,7 @@ The npm package supports both `import` and `require`. For a WebGL export or othe
 | `player` | `login()` returns false when unavailable or cancelled, and reloads the game on successful sign-in. `getProfile()` returns only `{ playerId, displayName, avatarUrl }` or null. The shell must issue opaque per-game IDs. |
 | `share` | `createUrl(params?)` and `getParam(name)` use the shell page, or the local page in standalone mode. If unavailable in an embed, they return null. |
 | `leaderboards` | `submitScore(id, score, periodKey?)`, `getTopScores(id, { periodKey, limit }?)`, `getPlayerRank(id, periodKey?)`. Without a capability, these return false, an empty array, and null respectively. |
+| `levels` | Headless progression, metrics, daily streaks, checkpoints and rewarded hints/skips. Uses the same storage and fallback as `save`. |
 | `multiplayer` | `createRoom(options?)`, `joinRoom(codeOrRoomId)`, `quickMatch(options?)`, and `listRooms()`. When unavailable, the first three return null and `listRooms()` returns an empty array. |
 
 ### Multiplayer
@@ -92,3 +93,40 @@ For local development, open two top-level browser tabs on the same localhost ori
 Pass `save: { schemaVersion: 2, migrate(value, from, to) { ... } }` to initialization to migrate older entries when read. Migrations are persisted before returning, and should not call the save API recursively.
 
 `jumby.economy` exposes `getState()`, `setState(state)`, `changeCurrency(currency, delta)`, and `purchaseItem({ itemId, currency, price, quantity? })`. It preserves extra JSON state alongside `currencies`, `items`, and `upgrades` in the reserved `_jumby_economy` key. Purchases return false on insufficient funds; a successful purchase writes the debit and item grant together and then emits analytics. Operations serialize within the same page; this helper is not an authoritative economy or a transaction across tabs/devices.
+
+### Level progression
+
+`jumby.levels` is available on the singleton and on every `new Jumby()`. The SDK manages progress, not maps, layouts, scoring, or screens. Integrate it as your game's entry and completion path: call `start(id)` before opening a level and advance only after `complete(id)` succeeds. The module rejects play and progression for locked IDs, but cannot prevent game code from bypassing the API; it is not an authoritative game server.
+
+```ts
+await jumby.initialize({ gameId: "my-game" });
+jumby.levels.configure({
+  levels: [{ id: "intro" }, { id: "canyon" }],
+  metrics: { score: "higher", seconds: "lower" },
+});
+
+const id = await jumby.levels.current();
+if (id !== undefined) {
+  await jumby.levels.start(id);
+  // Run the game-owned level, then report the outcome.
+  await jumby.levels.complete(id, { score: 240, seconds: 22.5, perfectRun: true });
+}
+```
+
+`configure(options?)` sets the mode, manifest, and optional per-metric directions. The manifest is a list of `{ id, chapter?, requires? }` with stable string IDs. `requires` adds a prerequisite in any manifest mode; every listed ID must be completed. Ensure the prerequisites and mode ordering allow every level to be reached.
+
+| Mode | Unlock behavior |
+| --- | --- |
+| `sequential` (default) | In a manifest, the first level is eligible immediately and each later level waits for its immediate predecessor. Without a manifest, IDs are `"1"`, `"2"`, and so on, with no fixed end. |
+| `chapter` | Set a `chapter` string on each level. Chapters follow their first appearance in the manifest; the next chapter becomes eligible when every level of the preceding chapter is completed. |
+| `open` | All manifest levels are eligible immediately, subject to `requires`. |
+| `manual` | Levels start locked. Call `unlock(id)` to grant access once prerequisites are met; it returns true only for a new grant. |
+| `daily` | No manifest. `current()` returns today's UTC `YYYY-MM-DD` ID. Pass an earlier date to play the archive; future dates are rejected. `getStreak()` returns `{ currentStreak, bestStreak }`. Only first-time completions (including skips) on the live UTC day count; archive play does not repair a missed streak. |
+
+- `current()` returns the first playable unfinished ID in progression order, or `undefined` if none is available (daily mode always returns today).
+- `get(id)` returns `{ status, attempts, completedAt, metrics? }`. Status is `locked`, `unlocked`, or `completed`; `completedAt` is the first completion's UTC ISO timestamp or `null`. Completed levels can be replayed.
+- `start(id)` increments attempts, `complete(id, metrics?)` records completion, and both return the updated record. `fail(id)` reports failure without changing attempts or unlocking the next level. Metrics with a direction keep the best finite number; other JSON metrics keep the latest supplied value. Unchanged metrics are kept.
+- `saveCheckpoint(id, json)`, `getCheckpoint(id)`, and `clearCheckpoint(id)` manage an optional JSON checkpoint. Absent checkpoints return `undefined`; completion and skipping clear the checkpoint, while failures and restarts leave it intact.
+- `unlockHint(id, { placement?, onStart? }?)` and `skip(id, { placement?, onStart? }?)` wrap `ads.showRewarded()`. If the ad doesn't complete, they return false without granting a reward. A successful hint returns true so the game can reveal its own hint; a successful skip marks the level completed for progression without recording a new attempt or metrics. A completed level cannot be skipped.
+
+Records are stored by stable ID in the versioned, reserved `_jumby_levels` save value. Reordering, adding, or temporarily removing levels does not erase their records; access to incomplete levels follows the current manifest. Don't write to the key directly or transform it in a game save migration. Save operations serialize within a page but are not transactions across devices. The module automatically emits `level_start`, `level_complete`, `level_fail`, `level_unlock` (manual), `level_hint_unlocked`, and `level_skip` with `{ level, mode, attempts }`; unavailable analytics don't block play.

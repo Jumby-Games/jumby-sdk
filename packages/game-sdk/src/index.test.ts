@@ -274,4 +274,65 @@ describe("Jumby in an embedded game", () => {
     });
     await failed;
   });
+
+  it("emits level analytics and only grants rewarded actions after the shell confirms completion", async () => {
+    const { promise, reply } = begin();
+    receive({ ...reply, capabilities: ["analytics.track", "ads.showRewarded"] });
+    await promise;
+    sdk.levels.configure({ levels: [{ id: "reward-start" }, { id: "reward-skip" }, { id: "reward-next" }] });
+
+    function analytics(name: string, level: string, attempts: number) {
+      const message = sent("sdk.request");
+      expect(message).toMatchObject({
+        method: "analytics.track", params: { name, properties: { level, mode: "sequential", attempts } },
+      });
+      receive({
+        ...envelope, type: "shell.response", requestId: message.requestId, sessionId,
+        method: "analytics.track", ok: true, result: null,
+      });
+    }
+
+    await sdk.levels.start("reward-start");
+    analytics("level_start", "reward-start", 1);
+    await sdk.levels.fail("reward-start");
+    analytics("level_fail", "reward-start", 1);
+    await sdk.levels.complete("reward-start");
+    analytics("level_complete", "reward-start", 1);
+    await expect(sdk.levels.skip("reward-next")).rejects.toMatchObject({ code: "LEVEL_LOCKED" });
+
+    async function answerAd(placement: string, completed: boolean, onStart: () => void) {
+      await vi.waitFor(() => expect(sent("sdk.request")).toMatchObject({
+        method: "ads.showRewarded", params: { placement },
+      }));
+      const { requestId } = sent("sdk.request");
+      const response = { ...envelope, requestId, sessionId, method: "ads.showRewarded" };
+      expect(onStart).not.toHaveBeenCalled();
+      receive({ ...response, type: "shell.request.progress", stage: "started" });
+      expect(onStart).toHaveBeenCalledOnce();
+      receive({ ...response, type: "shell.response", ok: true, result: { completed } });
+    }
+
+    const onSkipCancelled = vi.fn();
+    const cancelled = sdk.levels.skip("reward-skip", { placement: "skip-cancelled", onStart: onSkipCancelled });
+    await answerAd("skip-cancelled", false, onSkipCancelled);
+    await expect(cancelled).resolves.toBe(false);
+    await expect(sdk.levels.current()).resolves.toBe("reward-skip");
+
+    const onHintStart = vi.fn();
+    const hint = sdk.levels.unlockHint("reward-skip", { placement: "hint", onStart: onHintStart });
+    await answerAd("hint", true, onHintStart);
+    await expect(hint).resolves.toBe(true);
+    analytics("level_hint_unlocked", "reward-skip", 0);
+    await expect(sdk.levels.current()).resolves.toBe("reward-skip");
+
+    await sdk.levels.saveCheckpoint("reward-skip", { index: 2 });
+    const onSkipStart = vi.fn();
+    const skip = sdk.levels.skip("reward-skip", { placement: "skip", onStart: onSkipStart });
+    await answerAd("skip", true, onSkipStart);
+    await expect(skip).resolves.toBe(true);
+    analytics("level_skip", "reward-skip", 0);
+    await expect(sdk.levels.getCheckpoint("reward-skip")).resolves.toBeUndefined();
+    await expect(sdk.levels.get("reward-skip")).resolves.toMatchObject({ status: "completed", attempts: 0 });
+    await expect(sdk.levels.current()).resolves.toBe("reward-next");
+  });
 });

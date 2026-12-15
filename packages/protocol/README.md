@@ -21,6 +21,9 @@ Every message has `channel: BRIDGE_CHANNEL` (`"jumby"`) and `protocolVersion: PR
 | Game → shell | `sdk.request` | Invoke a feature method with a request ID and session ID. |
 | Shell → game | `shell.response` | Echo request ID, session ID, and method; return a typed result or error. |
 | Shell → game | `shell.request.progress` | Echo the ad request ID, session ID, and method with `stage: "started"` when playback begins. |
+| Game → shell | `sdk.playtest.state` | Report declared levels and economy snapshots when the shell grants `PLAYTEST_CAPABILITY` (`"playtest"`). |
+| Shell → game | `shell.playtest` | Send a playtest command (`playtest.getState`, `playtest.jumpToLevel`, `playtest.unlockAll`, `playtest.resetProgress`, `playtest.grantCurrency`) with a `commandId`. |
+| Game → shell | `sdk.playtest.result` | Acknowledge a playtest command with `{ ok: true, state? }` or `{ ok: false, error }`. |
 
 `BridgeOperations` defines parameter and result contracts for analytics, both ad requests, all four save operations, player login/profile, share URLs/parameters, and leaderboard submission/query. Each granted capability is named after the allowed method. Analytics properties and save values use finite JSON data (no cycles, sparse arrays, or more than 64 nested containers). `save.set` and found `save.get` results can carry a positive `schemaVersion` (defaults to 1); `save.getAll` returns keyed `SaveEntry` records with explicit versions.
 

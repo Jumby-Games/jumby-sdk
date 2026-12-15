@@ -1,6 +1,7 @@
 export const BRIDGE_CHANNEL = "jumby" as const;
 export const PROTOCOL_VERSION = 1 as const;
 export const SDK_MAJOR_VERSION = 1 as const;
+export const PLAYTEST_CAPABILITY = "playtest" as const;
 
 export function isProtocolCompatible(version: unknown): version is typeof PROTOCOL_VERSION {
   return version === PROTOCOL_VERSION;
@@ -102,6 +103,47 @@ export type MultiplayerServerFrame =
   | ({ type: "error" } & BridgeError)
   | { type: "pong" };
 
+export type PlaytestLevelMode = "sequential" | "chapter" | "open" | "manual" | "daily";
+export type PlaytestLevelStatus = "locked" | "unlocked" | "completed";
+export type PlaytestResetScope = "all" | "levels" | "economy";
+
+export interface PlaytestLevelInfo {
+  readonly id: string;
+  readonly name?: string;
+  readonly chapter?: string;
+  readonly status: PlaytestLevelStatus;
+  readonly attempts: number;
+}
+
+export interface PlaytestLevelsSnapshot {
+  readonly mode: PlaytestLevelMode;
+  readonly procedural: boolean;
+  readonly currentLevelId: string | null;
+  readonly activeLevelId: string | null;
+  readonly levels: readonly PlaytestLevelInfo[];
+  readonly canJump: boolean;
+}
+
+export interface PlaytestEconomySnapshot {
+  readonly currencies: Readonly<Record<string, number>>;
+  readonly items: Readonly<Record<string, number>>;
+  readonly upgrades: Readonly<Record<string, number>>;
+}
+
+export interface PlaytestState {
+  readonly levels?: PlaytestLevelsSnapshot;
+  readonly economy?: PlaytestEconomySnapshot;
+}
+
+export type PlaytestCommand =
+  | { type: "playtest.getState" }
+  | { type: "playtest.jumpToLevel"; levelId: string }
+  | { type: "playtest.unlockAll" }
+  | { type: "playtest.resetProgress"; scope?: PlaytestResetScope }
+  | { type: "playtest.grantCurrency"; currency: string; amount: number };
+
+export type PlaytestCommandType = PlaytestCommand["type"];
+
 type GameSignal =
   | "game.loadingStart"
   | "game.loadingFinished"
@@ -198,10 +240,32 @@ export type BridgeResponse = {
   } & ({ ok: true; result: BridgeOperations[M]["result"] } | { ok: false; error: BridgeError });
 }[BridgeMethod];
 
+export type PlaytestStateMessage = BridgeEnvelope & {
+  type: "sdk.playtest.state";
+  sessionId: string;
+  state: PlaytestState;
+};
+
+export type PlaytestCommandResultMessage = BridgeEnvelope & {
+  type: "sdk.playtest.result";
+  commandId: string;
+  sessionId: string;
+  command: PlaytestCommandType;
+} & ({ ok: true; state?: PlaytestState } | { ok: false; error: BridgeError });
+
+export type PlaytestCommandMessage = BridgeEnvelope & {
+  type: "shell.playtest";
+  commandId: string;
+  sessionId: string;
+  command: PlaytestCommand;
+};
+
 export type GameToShellMessage =
   | InitializeMessage
   | (BridgeEnvelope & { type: "sdk.lifecycle"; sessionId: string; event: GameLifecycleEvent })
-  | BridgeRequest;
+  | BridgeRequest
+  | PlaytestStateMessage
+  | PlaytestCommandResultMessage;
 
 export type ShellToGameMessage =
   | InitializeResult
@@ -213,7 +277,8 @@ export type ShellToGameMessage =
     method: "ads.showCommercial" | "ads.showRewarded";
     stage: "started";
   })
-  | BridgeResponse;
+  | BridgeResponse
+  | PlaytestCommandMessage;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null) return false;
@@ -508,6 +573,69 @@ function isResponseResult(method: BridgeMethod, value: unknown): boolean {
   }
 }
 
+function isNonnegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isCountMap(value: unknown): value is Record<string, number> {
+  return isRecord(value) && Object.entries(value).every(([key, count]) => isNonemptyString(key) && isNonnegativeSafeInteger(count));
+}
+
+function isPlaytestLevelInfo(value: unknown): value is PlaytestLevelInfo {
+  return isRecord(value) && isNonemptyString(value.id) &&
+    (value.name === undefined || isNonemptyString(value.name)) &&
+    (value.chapter === undefined || isNonemptyString(value.chapter)) &&
+    (value.status === "locked" || value.status === "unlocked" || value.status === "completed") &&
+    isNonnegativeSafeInteger(value.attempts);
+}
+
+function isPlaytestLevelsSnapshot(value: unknown): value is PlaytestLevelsSnapshot {
+  return isRecord(value) &&
+    (value.mode === "sequential" || value.mode === "chapter" || value.mode === "open" || value.mode === "manual" || value.mode === "daily") &&
+    typeof value.procedural === "boolean" &&
+    (value.currentLevelId === null || isNonemptyString(value.currentLevelId)) &&
+    (value.activeLevelId === null || isNonemptyString(value.activeLevelId)) &&
+    isDenseArray(value.levels, isPlaytestLevelInfo) &&
+    typeof value.canJump === "boolean";
+}
+
+function isPlaytestEconomySnapshot(value: unknown): value is PlaytestEconomySnapshot {
+  return isRecord(value) && isCountMap(value.currencies) && isCountMap(value.items) && isCountMap(value.upgrades);
+}
+
+export function isPlaytestState(value: unknown): value is PlaytestState {
+  return isRecord(value) &&
+    (value.levels === undefined || isPlaytestLevelsSnapshot(value.levels)) &&
+    (value.economy === undefined || isPlaytestEconomySnapshot(value.economy));
+}
+
+const playtestCommands = {
+  "playtest.getState": true,
+  "playtest.jumpToLevel": true,
+  "playtest.unlockAll": true,
+  "playtest.resetProgress": true,
+  "playtest.grantCurrency": true,
+} satisfies Record<PlaytestCommandType, true>;
+
+function isPlaytestCommandType(value: unknown): value is PlaytestCommandType {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(playtestCommands, value);
+}
+
+export function isPlaytestCommand(value: unknown): value is PlaytestCommand {
+  if (!isRecord(value) || !isPlaytestCommandType(value.type)) return false;
+  switch (value.type) {
+    case "playtest.getState":
+    case "playtest.unlockAll":
+      return true;
+    case "playtest.jumpToLevel":
+      return isNonemptyString(value.levelId);
+    case "playtest.resetProgress":
+      return value.scope === undefined || value.scope === "all" || value.scope === "levels" || value.scope === "economy";
+    case "playtest.grantCurrency":
+      return isNonemptyString(value.currency) && isSchemaVersion(value.amount);
+  }
+}
+
 function isEnvelope(value: unknown): value is Record<string, unknown> & BridgeEnvelope {
   return isRecord(value) && value.channel === BRIDGE_CHANNEL && isProtocolCompatible(value.protocolVersion);
 }
@@ -522,6 +650,13 @@ export function isGameToShellMessage(value: unknown): value is GameToShellMessag
     case "sdk.request":
       return isNonemptyString(value.requestId) && isNonemptyString(value.sessionId) &&
         isBridgeMethod(value.method) && isRequestParams(value.method, value.params);
+    case "sdk.playtest.state":
+      return isNonemptyString(value.sessionId) && isPlaytestState(value.state);
+    case "sdk.playtest.result":
+      return isNonemptyString(value.commandId) && isNonemptyString(value.sessionId) &&
+        isPlaytestCommandType(value.command) &&
+        ((value.ok === true && (value.state === undefined || isPlaytestState(value.state))) ||
+          (value.ok === false && isBridgeError(value.error)));
     default:
       return false;
   }
@@ -543,6 +678,8 @@ export function isShellToGameMessage(value: unknown): value is ShellToGameMessag
       return isNonemptyString(value.requestId) && isNonemptyString(value.sessionId) &&
         isBridgeMethod(value.method) && ((value.ok === true && isResponseResult(value.method, value.result)) ||
         (value.ok === false && isBridgeError(value.error)));
+    case "shell.playtest":
+      return isNonemptyString(value.commandId) && isNonemptyString(value.sessionId) && isPlaytestCommand(value.command);
     default:
       return false;
   }

@@ -1,4 +1,4 @@
-import { isJsonValue, type JsonValue } from "@jumby/protocol";
+import { isJsonValue, type JsonValue, type PlaytestLevelInfo, type PlaytestLevelsSnapshot } from "@jumby/protocol";
 import { JumbyError } from "./error";
 import type { RewardedOptions } from "./modules";
 import type { createSave } from "./save";
@@ -10,6 +10,7 @@ export type LevelMetricDirection = "higher" | "lower";
 
 export interface LevelDefinition {
   id: string;
+  name?: string;
   chapter?: string;
   requires?: readonly string[];
 }
@@ -78,13 +79,19 @@ function configuration(options: LevelsOptions) {
     (mode === "daily" ? manifest !== undefined : (mode !== "sequential" || manifest !== undefined) && !Array.isArray(manifest))) {
     invalidConfig("The selected levels mode does not support this manifest.");
   }
-  const definitions = new Map<string, { requires: readonly string[]; previous?: readonly string[] }>();
+  const definitions = new Map<string, { name?: string; chapter?: string; requires: readonly string[]; previous?: readonly string[] }>();
   const ordered: string[] = [];
   const chapters = new Map<string, { ids: string[]; previous?: readonly string[] }>();
   let lastChapter: { ids: string[]; previous?: readonly string[] } | undefined;
   for (const level of manifest ?? []) {
     if (!level || !isId(level.id) || definitions.has(level.id)) {
       invalidConfig("Manifest level IDs must be unique nonempty strings.");
+    }
+    if (level.name !== undefined && !isId(level.name)) {
+      invalidConfig("Level names must be nonempty strings.");
+    }
+    if (level.chapter !== undefined && !isId(level.chapter)) {
+      invalidConfig("Level chapters must be nonempty strings.");
     }
     const requires = level.requires ?? [];
     if (!Array.isArray(requires) || !Array.from(requires).every(isId) || requires.includes(level.id)) {
@@ -103,7 +110,12 @@ function configuration(options: LevelsOptions) {
       chapter.ids.push(level.id);
       previous = chapter.previous;
     }
-    definitions.set(level.id, { requires: [...requires], previous });
+    definitions.set(level.id, {
+      ...(level.name === undefined ? {} : { name: level.name }),
+      ...(level.chapter === undefined ? {} : { chapter: level.chapter }),
+      requires: [...requires],
+      previous,
+    });
     ordered.push(level.id);
   }
   for (const { requires } of definitions.values()) {
@@ -159,8 +171,17 @@ function saved(value: State, id: string): SavedLevel | undefined {
   return record;
 }
 
-function status(config: Config, value: State, id: string, record: SavedLevel | undefined): LevelStatus {
+type PlaytestOverrides = { unlockAll: boolean; unlocked: ReadonlySet<string> };
+
+function status(
+  config: Config,
+  value: State,
+  id: string,
+  record: SavedLevel | undefined,
+  overrides: PlaytestOverrides,
+): LevelStatus {
   if (record?.status === "completed") return "completed";
+  if (overrides.unlockAll || overrides.unlocked.has(id)) return "unlocked";
   const done = (prerequisite: string) => saved(value, prerequisite)?.status === "completed";
   if (config.procedural) return id === "1" || done(String(Number(id) - 1)) ? "unlocked" : "locked";
   const definition = config.definitions.get(id);
@@ -168,10 +189,10 @@ function status(config: Config, value: State, id: string, record: SavedLevel | u
   return config.mode === "manual" && !record?.manualUnlock ? "locked" : "unlocked";
 }
 
-function getRecord(config: Config, value: State, id: string): LevelRecord {
+function getRecord(config: Config, value: State, id: string, overrides: PlaytestOverrides): LevelRecord {
   const record = saved(value, id);
   return {
-    status: status(config, value, id, record),
+    status: status(config, value, id, record, overrides),
     attempts: record?.attempts ?? 0,
     completedAt: record?.completedAt ?? null,
     ...(record?.metrics === undefined ? {} : { metrics: record.metrics }),
@@ -215,8 +236,17 @@ function recordStreak(value: State, date: string): State {
   };
 }
 
-export function createLevels(save: ReturnType<typeof createSave>, track: Track, showRewarded: ShowRewarded): Levels {
+export function createLevels(
+  save: ReturnType<typeof createSave>,
+  track: Track,
+  showRewarded: ShowRewarded,
+  onStateChange?: () => void,
+) {
   let config = configuration({});
+  let configured = false;
+  let touched = false;
+  let activeLevelId: string | null = null;
+  const overrides = { unlockAll: false, unlocked: new Set<string>() };
   const update = <T>(action: (value: State) => { value?: State; result: T }) => save.update(key, (raw) => action(state(raw)));
   const read = <T>(action: (value: State) => T) => update((value) => ({ result: action(value) }));
   const context = (id: string) => {
@@ -229,12 +259,25 @@ export function createLevels(save: ReturnType<typeof createSave>, track: Track, 
   const emit = (name: string, active: Config, id: string, record: LevelRecord) => {
     void track(name, { level: id, mode: active.mode, attempts: record.attempts }).catch(() => {});
   };
+  const notify = () => {
+    onStateChange?.();
+  };
+  const findCurrent = (active: Config, value: State, today: string): string | undefined => {
+    if (active.mode === "daily") return today;
+    if (active.procedural) {
+      let number = 1;
+      while (Number.isSafeInteger(number) && saved(value, String(number))?.status === "completed") number++;
+      return Number.isSafeInteger(number) ? String(number) : undefined;
+    }
+    return active.ordered.find((id) => status(active, value, id, saved(value, id), overrides) === "unlocked");
+  };
 
   async function finish(id: string, metrics?: LevelMetrics, rewarded = false) {
+    touched = true;
     const { active, now, today } = context(id);
     const input = metrics === undefined ? undefined : metricInput(active, metrics);
     const record = await update((value) => {
-      const before = getRecord(active, value, id);
+      const before = getRecord(active, value, id, overrides);
       ensurePlayable(before);
       if (rewarded && before.status === "completed") return { result: undefined };
       const after: LevelRecord = {
@@ -247,15 +290,19 @@ export function createLevels(save: ReturnType<typeof createSave>, track: Track, 
       if (active.mode === "daily" && id === today && before.status !== "completed") next = recordStreak(next, today);
       return { value: next, result: after };
     });
-    if (record) emit(rewarded ? "level_skip" : "level_complete", active, id, record);
+    if (record) {
+      emit(rewarded ? "level_skip" : "level_complete", active, id, record);
+      notify();
+    }
     return record;
   }
 
   async function changeCheckpoint(id: string, checkpoint?: JsonValue) {
+    touched = true;
     const { active } = context(id);
     await update((value) => {
       if (checkpoint !== undefined) {
-        const record = getRecord(active, value, id);
+        const record = getRecord(active, value, id, overrides);
         ensurePlayable(record);
         return { value: withLevel(value, id, { ...saved(value, id), ...record, checkpoint }), result: undefined };
       }
@@ -268,8 +315,9 @@ export function createLevels(save: ReturnType<typeof createSave>, track: Track, 
   }
 
   async function reward(id: string, options: RewardedOptions | undefined, skip: boolean) {
+    touched = true;
     const { active } = context(id);
-    const record = await read((value) => getRecord(active, value, id));
+    const record = await read((value) => getRecord(active, value, id, overrides));
     ensurePlayable(record);
     if (skip && record.status === "completed") return false;
     if (config !== active || !(await showRewarded(options)).completed || config !== active) return false;
@@ -278,64 +326,106 @@ export function createLevels(save: ReturnType<typeof createSave>, track: Track, 
     return true;
   }
 
-  return {
+  function proceduralIds(value: State, currentId: string | undefined): string[] {
+    const known = new Set<number>([1]);
+    const collect = (id: string | null | undefined) => {
+      if (id && /^[1-9]\d*$/.test(id)) {
+        const n = Number(id);
+        if (Number.isSafeInteger(n)) known.add(n);
+      }
+    };
+    collect(currentId);
+    collect(activeLevelId);
+    for (const id of Object.keys(value.levels)) collect(id);
+    for (const id of overrides.unlocked) collect(id);
+    let max = 1;
+    for (const n of known) if (n > max) max = n;
+    const ids: number[] = [];
+    const rangeEnd = Math.min(max, 200);
+    for (let i = 1; i <= rangeEnd; i++) ids.push(i);
+    if (max > 200) {
+      for (const n of Array.from(known).sort((a, b) => a - b)) {
+        if (n > 200) ids.push(n);
+      }
+    }
+    return ids.map(String);
+  }
+
+  function dailyIds(value: State, today: string): string[] {
+    const ids = new Set<string>([today]);
+    for (const id of Object.keys(value.levels)) {
+      if (Number.isFinite(day(id)) && day(id) <= day(today)) ids.add(id);
+    }
+    if (activeLevelId && Number.isFinite(day(activeLevelId)) && day(activeLevelId) <= day(today)) {
+      ids.add(activeLevelId);
+    }
+    return Array.from(ids).sort().reverse();
+  }
+
+  const api: Levels = {
     configure(options = {}) {
       config = configuration(options);
+      configured = true;
+      activeLevelId = null;
+      notify();
     },
     async current() {
+      touched = true;
       const active = config;
       const today = utcDate();
-      return read((value) => {
-        if (active.mode === "daily") return today;
-        if (active.procedural) {
-          let number = 1;
-          while (Number.isSafeInteger(number) && saved(value, String(number))?.status === "completed") number++;
-          return Number.isSafeInteger(number) ? String(number) : undefined;
-        }
-        return active.ordered.find((id) => status(active, value, id, saved(value, id)) === "unlocked");
-      });
+      return read((value) => findCurrent(active, value, today));
     },
     async get(id) {
+      touched = true;
       const { active } = context(id);
-      return read((value) => getRecord(active, value, id));
+      return read((value) => getRecord(active, value, id, overrides));
     },
     async start(id) {
+      touched = true;
       const { active } = context(id);
       const record = await update((value) => {
-        const before = getRecord(active, value, id);
+        const before = getRecord(active, value, id, overrides);
         ensurePlayable(before);
         const attempts = before.attempts + 1;
         if (!count(attempts)) invalidState();
         const after = { ...before, attempts };
         return { value: withLevel(value, id, { ...saved(value, id), ...after }), result: after };
       });
+      activeLevelId = id;
       emit("level_start", active, id, record);
+      notify();
       return record;
     },
     async complete(id, metrics) {
       return (await finish(id, metrics))!;
     },
     async fail(id) {
+      touched = true;
       const { active } = context(id);
-      const record = await read((value) => getRecord(active, value, id));
+      const record = await read((value) => getRecord(active, value, id, overrides));
       ensurePlayable(record);
       emit("level_fail", active, id, record);
     },
     async unlock(id) {
+      touched = true;
       const { active } = context(id);
       if (active.mode !== "manual") throw new JumbyError("INVALID_LEVEL_MODE", "Explicit unlocks require manual mode.");
       const record = await update((value) => {
-        const before = getRecord(active, value, id);
+        const before = getRecord(active, value, id, overrides);
         if (before.status !== "locked") return { result: undefined };
         const { requires } = active.definitions.get(id)!;
         if (!requires.every((required) => saved(value, required)?.status === "completed")) return { result: undefined };
         const after: LevelRecord = { ...before, status: "unlocked" };
         return { value: withLevel(value, id, { ...saved(value, id), ...after, manualUnlock: true }), result: after };
       });
-      if (record) emit("level_unlock", active, id, record);
+      if (record) {
+        emit("level_unlock", active, id, record);
+        notify();
+      }
       return record !== undefined;
     },
     async getStreak() {
+      touched = true;
       if (config.mode !== "daily") throw new JumbyError("INVALID_LEVEL_MODE", "Streaks require daily mode.");
       const today = day(utcDate());
       return read(({ streak }) => {
@@ -349,6 +439,7 @@ export function createLevels(save: ReturnType<typeof createSave>, track: Track, 
       await changeCheckpoint(id, JSON.parse(JSON.stringify(checkpoint)) as JsonValue);
     },
     async getCheckpoint(id) {
+      touched = true;
       context(id);
       return read((value) => saved(value, id)?.checkpoint);
     },
@@ -362,4 +453,57 @@ export function createLevels(save: ReturnType<typeof createSave>, track: Track, 
       return reward(id, options, true);
     },
   };
+
+  const playtest = {
+    isActive(): boolean {
+      return configured || touched;
+    },
+    async snapshot(canJump: boolean): Promise<PlaytestLevelsSnapshot> {
+      const active = config;
+      const today = utcDate();
+      return read((value) => {
+        const currentId = findCurrent(active, value, today);
+        const ids = active.mode === "daily"
+          ? dailyIds(value, today)
+          : active.procedural
+            ? proceduralIds(value, currentId)
+            : active.ordered;
+        const levels: PlaytestLevelInfo[] = ids.map((id) => {
+          const def = active.definitions.get(id);
+          const rec = getRecord(active, value, id, overrides);
+          return {
+            id,
+            ...(def?.name === undefined ? {} : { name: def.name }),
+            ...(def?.chapter === undefined ? {} : { chapter: def.chapter }),
+            status: rec.status,
+            attempts: rec.attempts,
+          };
+        });
+        return {
+          mode: active.mode,
+          procedural: active.procedural,
+          currentLevelId: currentId ?? null,
+          activeLevelId,
+          levels,
+          canJump,
+        };
+      });
+    },
+    prepareJump(levelId: string): void {
+      context(levelId);
+      touched = true;
+      overrides.unlocked.add(levelId);
+      activeLevelId = levelId;
+    },
+    unlockAll(): void {
+      overrides.unlockAll = true;
+    },
+    reset(): void {
+      overrides.unlockAll = false;
+      overrides.unlocked.clear();
+      activeLevelId = null;
+    },
+  };
+
+  return { api, playtest };
 }

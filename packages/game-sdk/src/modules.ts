@@ -4,6 +4,7 @@ import { JumbyError } from "./error";
 import type { Jumby } from "./index";
 import { createLevels } from "./levels";
 import { createMultiplayer } from "./multiplayer";
+import { createPlaytest, type PlaytestOutgoing } from "./playtest";
 import { createSave } from "./save";
 
 export interface CommercialOptions {
@@ -27,7 +28,11 @@ export function isUnavailable(error: unknown): boolean {
     error.code === "UNAVAILABLE" || error.code === "UNSUPPORTED_CAPABILITY" || error.code === "NOT_IMPLEMENTED");
 }
 
-export function createModules(sdk: Jumby, reportError: (error: BridgeError) => void) {
+export function createModules(
+  sdk: Jumby,
+  reportError: (error: BridgeError) => void,
+  sendPlaytest: (payload: PlaytestOutgoing) => void,
+) {
   const saves = createSave(sdk);
 
   async function optional<M extends BridgeMethod>(
@@ -111,9 +116,28 @@ export function createModules(sdk: Jumby, reportError: (error: BridgeError) => v
     },
   };
   const multiplayer = createMultiplayer(sdk, optional, reportError);
+  let notifyPlaytest = () => {};
+  const economy = createEconomy(saves, track, () => notifyPlaytest());
+  const levels = createLevels(saves, track, (options) => ads.showRewarded(options), () => notifyPlaytest());
+  const playtest = createPlaytest(sdk, saves, levels.playtest, economy.playtest, sendPlaytest);
+  notifyPlaytest = playtest.notifyStateChanged;
   return {
-    configureSave: saves.configure, save: saves.api, economy: createEconomy(saves, track), analytics, ads, player, share,
-    levels: createLevels(saves, track, (options) => ads.showRewarded(options)),
-    leaderboards, multiplayer: multiplayer.api, dispose: multiplayer.dispose,
+    configureSave: saves.configure,
+    save: saves.api,
+    economy: economy.api,
+    analytics,
+    ads,
+    player,
+    share,
+    levels: levels.api,
+    leaderboards,
+    multiplayer: multiplayer.api,
+    playtest: playtest.api,
+    onPlaytestConnected: playtest.onConnected,
+    handlePlaytestCommand: playtest.handleCommand,
+    dispose() {
+      multiplayer.dispose();
+      playtest.dispose();
+    },
   };
 }

@@ -1,5 +1,6 @@
 import {
   BRIDGE_CHANNEL,
+  PLAYTEST_CAPABILITY,
   PROTOCOL_VERSION,
   isGameToShellMessage,
   isShellToGameMessage,
@@ -18,7 +19,11 @@ import { Lifecycle, lockFrameScroll } from "./lifecycle";
 import { createModules } from "./modules";
 import type { SaveOptions } from "./save";
 
-export type { GameLifecycleEvent, SessionContext } from "@jumby/protocol";
+export { PLAYTEST_CAPABILITY } from "@jumby/protocol";
+export type {
+  GameLifecycleEvent, PlaytestCommand, PlaytestCommandType, PlaytestEconomySnapshot, PlaytestLevelInfo,
+  PlaytestLevelMode, PlaytestLevelsSnapshot, PlaytestLevelStatus, PlaytestResetScope, PlaytestState, SessionContext,
+} from "@jumby/protocol";
 export { JumbyError } from "./error";
 export type { SaveOptions } from "./save";
 export type { EconomyState, PurchaseItemOptions } from "./economy";
@@ -30,6 +35,7 @@ export type {
   Multiplayer, MultiplayerCreateRoomOptions, MultiplayerPlayer, MultiplayerQuickMatchOptions, MultiplayerRoom,
   MultiplayerRoomListing, MultiplayerState,
 } from "./multiplayer";
+export type { Playtest, PlaytestCurrencyGrant, PlaytestHandlers } from "./playtest";
 export const SDK_VERSION = version;
 export const DEFAULT_SHELL_ORIGIN = "https://jumby.gg";
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -102,7 +108,18 @@ export class Jumby {
   #muted?: boolean;
   #shellPaused = false;
   readonly #lifecycle = new Lifecycle();
-  readonly #modules = createModules(this, (error) => this.#dispatch({ type: "game.error", error }));
+  readonly #modules = createModules(
+    this,
+    (error) => this.#dispatch({ type: "game.error", error }),
+    (payload) => {
+      if (!this.#connection || !this.#session || this.#disposed || !this.hasCapability(PLAYTEST_CAPABILITY)) return;
+      try {
+        this.#post({ ...envelope, sessionId: this.#session.sessionId, ...payload });
+      } catch {
+        // Playtest reporting must never disrupt live gameplay.
+      }
+    },
+  );
   readonly save = this.#modules.save;
   readonly economy = this.#modules.economy;
   readonly levels = this.#modules.levels;
@@ -112,6 +129,7 @@ export class Jumby {
   readonly share = this.#modules.share;
   readonly leaderboards = this.#modules.leaderboards;
   readonly multiplayer = this.#modules.multiplayer;
+  readonly playtest = this.#modules.playtest;
 
   get mode(): "shell" | "standalone" | undefined {
     return this.#session ? (this.#connection ? "shell" : "standalone") : undefined;
@@ -179,6 +197,7 @@ export class Jumby {
             this.#session = publicSession(message.session);
             this.#capabilities = Object.freeze([...new Set(message.capabilities)]);
             this.#unlockScroll = lockFrameScroll(frame);
+            if (this.hasCapability(PLAYTEST_CAPABILITY)) this.#modules.onPlaytestConnected();
             resolve(this.#session);
           },
         };
@@ -310,6 +329,10 @@ export class Jumby {
       return;
     }
     if (message.sessionId !== this.#session?.sessionId) return;
+    if (message.type === "shell.playtest") {
+      if (this.hasCapability(PLAYTEST_CAPABILITY)) void this.#modules.handlePlaytestCommand(message);
+      return;
+    }
     if (message.type === "shell.lifecycle") {
       const control = message.event;
       if (control.type === "game.audioMute") {

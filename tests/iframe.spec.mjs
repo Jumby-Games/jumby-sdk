@@ -18,21 +18,24 @@ const capabilities = [
   "leaderboards.getPlayerRank", "save.get", "save.set", "save.getAll", "save.delete",
   "multiplayer.listRooms",
 ];
+const playtestEnabled = new URL(location.href).searchParams.has("playtest");
+const activeCapabilities = playtestEnabled ? [...capabilities, "playtest"] : capabilities;
 let signedIn = false;
 const saves = new Map();
 const send = (message) => game.postMessage({ ...envelope, ...message }, gameOrigin);
 window.received = [];
 window.control = (event, id = sessionId) => send({ type: "shell.lifecycle", sessionId: id, event });
+window.sendPlaytest = (commandId, command) => send({ type: "shell.playtest", commandId, sessionId, command });
 window.addEventListener("message", ({ origin, source, data }) => {
   if (origin !== gameOrigin || source !== game || !isGameToShellMessage(data)) return;
   window.received.push(data);
   if (data.type === "sdk.initialize" && isSdkCompatible(data.sdkVersion) && data.gameId === "browser") {
     send({
-      type: "shell.initialize.result", requestId: data.requestId, ok: true, capabilities,
+      type: "shell.initialize.result", requestId: data.requestId, ok: true, capabilities: activeCapabilities,
       session: { sessionId, gameId: data.gameId, ...(signedIn ? { profile } : {}) },
     });
   }
-  if (data.type !== "sdk.request" || data.sessionId !== sessionId || !capabilities.includes(data.method)) return;
+  if (data.type !== "sdk.request" || data.sessionId !== sessionId || !activeCapabilities.includes(data.method)) return;
   const { requestId, method, params } = data;
   let result = null;
   switch (method) {
@@ -262,4 +265,74 @@ test("standalone multiplayer syncs two tabs and transfers the room when the host
   await page.goto("about:blank");
   await expect.poll(() => guest.evaluate(() => ({ isHost: room.isHost, count: room.players.length, state: room.state })))
     .toEqual({ isHost: true, count: 1, state: { turn: 1 } });
+});
+
+test("cross-origin playtest bridge reports state and handles host commands", async ({ page }) => {
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto(`${host.origin}/?playtest=1`);
+  await expect.poll(() => page.frames().some((frame) => frame.url().startsWith(game.origin))).toBe(true);
+  const frame = page.frames().find((frame) => frame.url().startsWith(game.origin));
+  await frame.waitForFunction(() => window.connected);
+
+  await frame.evaluate(() => {
+    window.playtestEvents = [];
+    sdk.levels.configure({
+      levels: [
+        { id: "lvl-1", name: "Tutorial" },
+        { id: "lvl-2", name: "Canyon" },
+        { id: "lvl-3", name: "Summit" },
+      ],
+    });
+    sdk.playtest.register({
+      onJumpToLevel: async (levelId) => {
+        window.playtestEvents.push(["jump", levelId]);
+        await sdk.levels.start(levelId);
+      },
+      onUnlockAll: () => {
+        window.playtestEvents.push(["unlockAll"]);
+      },
+      onGrantCurrency: (grant) => {
+        window.playtestEvents.push(["grant", grant.currency, grant.amount, grant.balance]);
+      },
+      onResetProgress: (scope) => {
+        window.playtestEvents.push(["reset", scope]);
+      },
+    });
+  });
+
+  await expect.poll(() => page.evaluate(() =>
+    window.received.filter(({ type }) => type === "sdk.playtest.state").at(-1)?.state.levels?.canJump)).toBe(true);
+
+  await page.evaluate(() => {
+    sendPlaytest("cmd-jump", { type: "playtest.jumpToLevel", levelId: "lvl-3" });
+  });
+  await expect.poll(() => page.evaluate(() =>
+    window.received.find(({ type, commandId }) => type === "sdk.playtest.result" && commandId === "cmd-jump")))
+    .toMatchObject({ ok: true, command: "playtest.jumpToLevel" });
+
+  await page.evaluate(() => {
+    sendPlaytest("cmd-unlock", { type: "playtest.unlockAll" });
+    sendPlaytest("cmd-grant", { type: "playtest.grantCurrency", currency: "coins", amount: 500 });
+  });
+  await expect.poll(() => page.evaluate(() =>
+    window.received.find(({ type, commandId }) => type === "sdk.playtest.result" && commandId === "cmd-grant")))
+    .toMatchObject({ ok: true, state: { economy: { currencies: { coins: 500 } } } });
+
+  await page.evaluate(() => {
+    sendPlaytest("cmd-reset", { type: "playtest.resetProgress" });
+  });
+  await expect.poll(() => page.evaluate(() =>
+    window.received.find(({ type, commandId }) => type === "sdk.playtest.result" && commandId === "cmd-reset")))
+    .toMatchObject({ ok: true });
+
+  expect(await frame.evaluate(() => window.playtestEvents)).toEqual([
+    ["jump", "lvl-3"],
+    ["unlockAll"],
+    ["grant", "coins", 500, 500],
+    ["reset", "all"],
+  ]);
+  expect(await frame.evaluate(() => sdk.levels.get("lvl-3"))).toMatchObject({ status: "locked", attempts: 0 });
+  expect(await frame.evaluate(() => sdk.economy.getState())).toEqual({ currencies: {}, items: {}, upgrades: {} });
+  expect(errors).toEqual([]);
 });

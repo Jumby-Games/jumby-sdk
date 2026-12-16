@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   BRIDGE_CHANNEL,
+  PLAYTEST_CAPABILITY,
   PROTOCOL_VERSION,
   isGameToShellMessage,
   isMultiplayerClientFrame,
   isMultiplayerServerFrame,
+  isPlaytestCommand,
+  isPlaytestState,
   isProtocolCompatible,
   isSdkCompatible,
   isShellToGameMessage,
@@ -175,5 +178,85 @@ describe("directional runtime validators", () => {
     }
     const shared = { score: 12 };
     expect(accepts([shared, shared])).toBe(true);
+  });
+});
+
+describe("playtest protocol", () => {
+  it("validates playtest commands, state snapshots, and command results in their respective directions", () => {
+    expect(PLAYTEST_CAPABILITY).toBe("playtest");
+
+    const validCommands = [
+      { type: "playtest.getState" },
+      { type: "playtest.jumpToLevel", levelId: "lvl-2" },
+      { type: "playtest.unlockAll" },
+      { type: "playtest.resetProgress" },
+      { type: "playtest.resetProgress", scope: "all" },
+      { type: "playtest.resetProgress", scope: "levels" },
+      { type: "playtest.resetProgress", scope: "economy" },
+      { type: "playtest.grantCurrency", currency: "coins", amount: 100 },
+    ];
+    for (const command of validCommands) {
+      expect(isPlaytestCommand(command)).toBe(true);
+      const msg = { ...envelope, type: "shell.playtest", commandId: "c1", sessionId: "s", command };
+      expect(isShellToGameMessage(msg)).toBe(true);
+      expect(isGameToShellMessage(msg)).toBe(false);
+    }
+
+    const invalidCommands = [
+      { type: "playtest.jumpToLevel", levelId: " " },
+      { type: "playtest.jumpToLevel" },
+      { type: "playtest.resetProgress", scope: "saves" },
+      { type: "playtest.grantCurrency", currency: "", amount: 10 },
+      { type: "playtest.grantCurrency", currency: "coins", amount: 0 },
+      { type: "playtest.grantCurrency", currency: "coins", amount: -5 },
+      { type: "playtest.grantCurrency", currency: "coins", amount: 1.5 },
+      { type: "playtest.unknown" },
+    ];
+    for (const command of invalidCommands) {
+      expect(isPlaytestCommand(command)).toBe(false);
+      expect(isShellToGameMessage({ ...envelope, type: "shell.playtest", commandId: "c1", sessionId: "s", command })).toBe(false);
+    }
+
+    const validState = {
+      levels: {
+        mode: "chapter",
+        procedural: false,
+        currentLevelId: "lvl-1",
+        activeLevelId: null,
+        canJump: true,
+        levels: [
+          { id: "lvl-1", name: "Intro", chapter: "act-1", status: "unlocked", attempts: 0 },
+          { id: "lvl-2", status: "locked", attempts: 0 },
+        ],
+      },
+      economy: { currencies: { coins: 50 }, items: { sword: 1 }, upgrades: { speed: 2 } },
+    };
+    expect(isPlaytestState({})).toBe(true);
+    expect(isPlaytestState(validState)).toBe(true);
+    const stateMsg = { ...envelope, type: "sdk.playtest.state", sessionId: "s", state: validState };
+    expect(isGameToShellMessage(stateMsg)).toBe(true);
+    expect(isShellToGameMessage(stateMsg)).toBe(false);
+
+    for (const invalidState of [
+      { levels: { ...validState.levels, mode: "endless" } },
+      { levels: { ...validState.levels, levels: [{ id: "lvl-1", status: "unknown", attempts: 0 }] } },
+      { levels: { ...validState.levels, levels: [{ id: "lvl-1", status: "unlocked", attempts: -1 }] } },
+      { levels: { ...validState.levels, levels: new Array(1) } },
+      { economy: { currencies: { coins: -1 }, items: {}, upgrades: {} } },
+      { economy: { currencies: { coins: 1.5 }, items: {}, upgrades: {} } },
+    ]) {
+      expect(isPlaytestState(invalidState)).toBe(false);
+      expect(isGameToShellMessage({ ...envelope, type: "sdk.playtest.state", sessionId: "s", state: invalidState })).toBe(false);
+    }
+
+    const okResult = { ...envelope, type: "sdk.playtest.result", commandId: "c1", sessionId: "s", command: "playtest.unlockAll", ok: true, state: validState };
+    const okNoState = { ...envelope, type: "sdk.playtest.result", commandId: "c1", sessionId: "s", command: "playtest.unlockAll", ok: true };
+    const errResult = { ...envelope, type: "sdk.playtest.result", commandId: "c1", sessionId: "s", command: "playtest.jumpToLevel", ok: false, error: { code: "NOT_SUPPORTED", message: "No handler" } };
+    expect(isGameToShellMessage(okResult)).toBe(true);
+    expect(isGameToShellMessage(okNoState)).toBe(true);
+    expect(isGameToShellMessage(errResult)).toBe(true);
+    expect(isShellToGameMessage(okResult)).toBe(false);
+    expect(isGameToShellMessage({ ...errResult, error: "bad" })).toBe(false);
+    expect(isGameToShellMessage({ ...okResult, command: "playtest.nope" })).toBe(false);
   });
 });

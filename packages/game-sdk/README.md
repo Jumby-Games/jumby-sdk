@@ -60,6 +60,7 @@ The npm package supports both `import` and `require`. For a WebGL export or othe
 | `leaderboards` | `submitScore(id, score, periodKey?)`, `getTopScores(id, { periodKey, limit }?)`, `getPlayerRank(id, periodKey?)`. Without a capability, these return false, an empty array, and null respectively. |
 | `levels` | Headless progression, metrics, daily streaks, checkpoints and rewarded hints/skips. Uses the same storage and fallback as `save`. |
 | `multiplayer` | `createRoom(options?)`, `joinRoom(codeOrRoomId)`, `quickMatch(options?)`, and `listRooms()`. When unavailable, the first three return null and `listRooms()` returns an empty array. |
+| `playtest` | Optional Playtest bridge hooks (`active`, `register`, `onJumpToLevel`, `onUnlockAll`, `onResetProgress`, `onGrantCurrency`, `getState`, `reportState`). Strictly gated on the shell `"playtest"` capability so live gameplay is unaffected. |
 
 ### Multiplayer
 
@@ -132,3 +133,16 @@ if (id !== undefined) {
 - `unlockHint(id, { placement?, onStart? }?)` and `skip(id, { placement?, onStart? }?)` wrap `ads.showRewarded()`. If the ad doesn't complete, they return false without granting a reward. A successful hint returns true so the game can reveal its own hint; a successful skip marks the level completed for progression without recording a new attempt or metrics. A completed level cannot be skipped.
 
 Records are stored by stable ID in the versioned, reserved `_jumby_levels` save value. Reordering, adding, or temporarily removing levels does not erase their records; access to incomplete levels follows the current manifest. Don't write to the key directly or transform it in a game save migration. Save operations serialize within a page but are not transactions across devices. The module automatically emits `level_start`, `level_complete`, `level_fail`, `level_unlock` (manual), `level_hint_unlocked`, and `level_skip` with `{ level, mode, attempts }`; unavailable analytics don't block play.
+
+### Playtest bridge hooks
+
+When a Playtest host shell grants `PLAYTEST_CAPABILITY` (`"playtest"`), `jumby.levels` and `jumby.economy` automatically report declared levels and current state to the host shell and handle host playtest commands (`jump-to-level`, `unlock-all`, `reset-progress`, `grant-currency`). In live gameplay or standalone mode (where `"playtest"` is not granted), `jumby.playtest.active` is `false`, nothing is sent to the host, and incoming playtest commands are ignored.
+
+```ts
+const off = jumby.playtest.register({
+  onJumpToLevel: (levelId) => loadLevel(levelId),
+  onUnlockAll: () => refreshLevelSelect(),
+  onResetProgress: () => resetUi(),
+  onGrantCurrency: ({ currency, balance }) => updateHud(currency, balance),
+});
+```

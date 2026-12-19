@@ -1,4 +1,8 @@
-import type { BridgeError, BridgeMethod, BridgeOperations, JsonValue, LeaderboardEntry, LeaderboardQuery, PlayerProfile } from "@jumby/protocol";
+import {
+  isAnalyticsProperties, isIdentifier, isLeaderboardLimit, isLeaderboardPeriodKey, isLeaderboardScore,
+  type BridgeError, type BridgeMethod, type BridgeOperations, type JsonValue, type LeaderboardEntry, type LeaderboardQuery,
+  type PlayerProfile,
+} from "@jumby/protocol";
 import { createEconomy } from "./economy";
 import { JumbyError } from "./error";
 import type { Jumby } from "./index";
@@ -23,7 +27,14 @@ function leaderboardEntry({ rank, score, player }: LeaderboardEntry): Leaderboar
   return { rank, score, player: profile(player) };
 }
 
-export function isUnavailable(error: unknown): boolean {
+function validateLeaderboardQuery(leaderboardId: string, periodKey?: string): void {
+  if (!isIdentifier(leaderboardId)) throw new JumbyError("INVALID_BOARD", "A leaderboard ID must be a 1–80 character identifier.");
+  if (periodKey !== undefined && !isLeaderboardPeriodKey(periodKey)) {
+    throw new JumbyError("INVALID_PERIOD", "Invalid leaderboard period.");
+  }
+}
+
+export function isUnavailable(error: unknown): error is JumbyError {
   return error instanceof JumbyError && (error.code === "TIMEOUT" || error.code === "SEND_FAILED" ||
     error.code === "UNAVAILABLE" || error.code === "UNSUPPORTED_CAPABILITY" || error.code === "NOT_IMPLEMENTED");
 }
@@ -31,6 +42,7 @@ export function isUnavailable(error: unknown): boolean {
 export function createModules(
   sdk: Jumby,
   reportError: (error: BridgeError) => void,
+  reportDiagnostic: (method: BridgeMethod, error: JumbyError) => void,
   sendPlaytest: (payload: PlaytestOutgoing) => void,
 ) {
   const saves = createSave(sdk);
@@ -38,17 +50,23 @@ export function createModules(
   async function optional<M extends BridgeMethod>(
     method: M, params: BridgeOperations[NoInfer<M>]["params"], options?: { onStart?: () => void; timeoutMs?: number },
   ): Promise<BridgeOperations[M]["result"] | undefined> {
-    if (!sdk.hasCapability(method)) return undefined;
     try {
+      if (!sdk.hasCapability(method)) {
+        throw new JumbyError("UNSUPPORTED_CAPABILITY", `The Jumby shell has not granted ${method}.`);
+      }
       return await sdk.request(method, params, options);
     } catch (error) {
-      if (!isUnavailable(error)) throw error;
+      if (sdk.strict || !isUnavailable(error)) throw error;
+      reportDiagnostic(method, error);
       return undefined;
     }
   }
 
   type Properties = Record<string, JsonValue>;
   const track = async (name: string, properties?: Properties): Promise<void> => {
+    if (!isIdentifier(name) || (properties !== undefined && !isAnalyticsProperties(properties))) {
+      throw new JumbyError("INVALID_EVENT", "Invalid analytics event name or properties.");
+    }
     await optional("analytics.track", { name, properties });
   };
   const analytics = {
@@ -104,13 +122,20 @@ export function createModules(
   };
   const leaderboards = {
     async submitScore(leaderboardId: string, score: number, periodKey?: string): Promise<boolean> {
+      validateLeaderboardQuery(leaderboardId, periodKey);
+      if (!isLeaderboardScore(score)) throw new JumbyError("INVALID_SCORE", "A leaderboard score must be finite and within ±1e12.");
       return (await optional("leaderboards.submitScore", { leaderboardId, score, periodKey })) === null;
     },
     async getTopScores(leaderboardId: string, options: Omit<LeaderboardQuery, "leaderboardId"> & { limit?: number } = {}): Promise<LeaderboardEntry[]> {
+      validateLeaderboardQuery(leaderboardId, options.periodKey);
+      if (options.limit !== undefined && !isLeaderboardLimit(options.limit)) {
+        throw new JumbyError("INVALID_LIMIT", "A leaderboard limit must be an integer from 1 to 100.");
+      }
       const result = await optional("leaderboards.getTopScores", { ...options, leaderboardId });
       return result?.map(leaderboardEntry) ?? [];
     },
     async getPlayerRank(leaderboardId: string, periodKey?: string): Promise<LeaderboardEntry | null> {
+      validateLeaderboardQuery(leaderboardId, periodKey);
       const result = await optional("leaderboards.getPlayerRank", { leaderboardId, periodKey });
       return result ? leaderboardEntry(result) : null;
     },

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   BRIDGE_CHANNEL,
+  MAX_ANALYTICS_PROPERTIES_CHARS,
+  MAX_LEADERBOARD_LIMIT,
+  MAX_LEADERBOARD_SCORE,
+  MAX_SCHEMA_VERSION,
   PLAYTEST_CAPABILITY,
   PROTOCOL_VERSION,
   isGameToShellMessage,
@@ -11,6 +15,7 @@ import {
   isProtocolCompatible,
   isSdkCompatible,
   isShellToGameMessage,
+  resolveLeaderboardPeriod,
 } from "./index";
 
 const envelope = { channel: BRIDGE_CHANNEL, protocolVersion: PROTOCOL_VERSION };
@@ -163,6 +168,53 @@ describe("directional runtime validators", () => {
     expect(isShellToGameMessage({ ...response, method: "save.get", result: { found: true } })).toBe(false);
     expect(isShellToGameMessage({ ...response, method: "save.get", result: { found: false } })).toBe(true);
     expect(isShellToGameMessage({ ...response, method: "save.set", result: null })).toBe(true);
+  });
+
+  it("enforces backend validation rules for analytics, saves, and leaderboards", () => {
+    const accepts = (method: string, params: unknown) => isGameToShellMessage({
+      ...envelope, type: "sdk.request", requestId: "r", sessionId: "s", method, params,
+    });
+    const name = "A0_.-".repeat(16);
+    const properties = { text: "a".repeat(MAX_ANALYTICS_PROPERTIES_CHARS - '{"text":""}'.length) };
+    expect(accepts("analytics.track", { name, properties })).toBe(true);
+    expect(accepts("analytics.track", { name })).toBe(true);
+    expect(accepts("analytics.track", { name, properties: { text: properties.text + "a" } })).toBe(false);
+    expect(accepts("analytics.track", { name, properties: [] })).toBe(false);
+    expect(accepts("analytics.track", { name, properties: { invalid: Infinity } })).toBe(false);
+    for (const key of ["", "bad key", name + "x"]) {
+      expect(accepts("analytics.track", { name: key })).toBe(false);
+      expect(accepts("save.get", { key })).toBe(false);
+      expect(accepts("save.delete", { key })).toBe(false);
+      expect(accepts("save.set", { key, value: null })).toBe(false);
+      expect(accepts("leaderboards.getPlayerRank", { leaderboardId: key })).toBe(false);
+    }
+    expect(accepts("save.delete", { key: name })).toBe(true);
+    expect(accepts("save.set", { key: name, value: null, schemaVersion: MAX_SCHEMA_VERSION })).toBe(true);
+    expect(accepts("save.set", { key: name, value: null, schemaVersion: MAX_SCHEMA_VERSION + 1 })).toBe(false);
+    const query = { leaderboardId: name, periodKey: "weekly:2024-02-26" };
+    expect(accepts("leaderboards.getTopScores", { ...query, limit: MAX_LEADERBOARD_LIMIT })).toBe(true);
+    expect(accepts("leaderboards.getPlayerRank", { leaderboardId: name })).toBe(true);
+    expect(accepts("leaderboards.submitScore", { ...query, score: -MAX_LEADERBOARD_SCORE })).toBe(true);
+    for (const limit of [0, 1.5, MAX_LEADERBOARD_LIMIT + 1]) {
+      expect(accepts("leaderboards.getTopScores", { ...query, limit })).toBe(false);
+    }
+    for (const score of [Infinity, NaN, MAX_LEADERBOARD_SCORE + 1]) {
+      expect(accepts("leaderboards.submitScore", { ...query, score })).toBe(false);
+    }
+    for (const periodKey of ["", "monthly", "daily:2023-02-29", "weekly:2024-02-27"]) {
+      expect(accepts("leaderboards.getPlayerRank", { ...query, periodKey })).toBe(false);
+    }
+  });
+
+  it("resolves leaderboard periods as UTC calendar keys", () => {
+    const sunday = new Date("2024-02-26T00:30:00+01:00");
+    expect(resolveLeaderboardPeriod(undefined, sunday)).toBe("all");
+    expect(resolveLeaderboardPeriod("daily", sunday)).toBe("daily:2024-02-25");
+    expect(resolveLeaderboardPeriod("weekly", sunday)).toBe("weekly:2024-02-19");
+    expect(resolveLeaderboardPeriod("daily:2024-02-29", sunday)).toBe("daily:2024-02-29");
+    expect(resolveLeaderboardPeriod("weekly:2024-02-26", sunday)).toBe("weekly:2024-02-26");
+    expect(resolveLeaderboardPeriod("weekly:2024-02-29", sunday)).toBeUndefined();
+    expect(resolveLeaderboardPeriod("daily:2024-04-31", sunday)).toBeUndefined();
   });
 
   it("rejects non-JSON, cyclic, sparse and overly deep feature values", () => {

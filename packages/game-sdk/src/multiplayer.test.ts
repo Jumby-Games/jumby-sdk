@@ -12,6 +12,7 @@ const ticket = {
   roomId: "room-id", code: "K7M4XP", wsUrl: "wss://mp.example/room?version=1&token=old",
   token: "a+b? c", shareUrl: "https://jumby.gg/game?room=K7M4XP", playerId: "self",
 };
+const freshTicket = { ...ticket, wsUrl: "wss://mp.example/reconnect?version=2", token: "fresh+a/b" };
 const self = { id: ticket.playerId, displayName: "Pat", avatarUrl: null, isHost: true, state: {} };
 const other = { id: "other", displayName: "Riley", avatarUrl: null, isHost: false, state: {} };
 const welcome = {
@@ -215,7 +216,7 @@ describe("multiplayer in the shell", () => {
 
   it("pings, reconnects with increasing delays, refreshes the room, and cancels retries on leave", async () => {
     vi.useFakeTimers();
-    const { sdk, reply } = await shell();
+    const { sdk, reply, lastRequest } = await shell();
     const opened = sdk.multiplayer.createRoom();
     reply("multiplayer.createRoom", ticket);
     await vi.advanceTimersByTimeAsync(0);
@@ -233,18 +234,25 @@ describe("multiplayer in the shell", () => {
     socket.receive({ type: "pong" });
     await vi.advanceTimersByTimeAsync(5_000);
     expect(disconnect).not.toHaveBeenCalled();
+    vi.setSystemTime(Date.now() + 300_000);
     socket.close("network split");
     expect(disconnect).toHaveBeenCalledExactlyOnceWith("network split");
     expect(() => room.send("input", null)).toThrow(expect.objectContaining({ code: "ROOM_DISCONNECTED" }));
     await vi.advanceTimersByTimeAsync(249);
     expect(FakeSocket.instances).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
+    expect(lastRequest()).toMatchObject({ method: "multiplayer.joinRoom", params: { codeOrRoomId: ticket.roomId } });
+    expect(FakeSocket.instances).toHaveLength(1);
+    reply("multiplayer.joinRoom", freshTicket);
+    await vi.advanceTimersByTimeAsync(0);
     FakeSocket.instances[1].close();
     await vi.advanceTimersByTimeAsync(499);
     expect(FakeSocket.instances).toHaveLength(2);
     await vi.advanceTimersByTimeAsync(1);
     const reconnected = FakeSocket.instances[2];
-    expect(reconnected.url).toBe(socket.url);
+    expect(new URL(reconnected.url).pathname).toBe("/reconnect");
+    expect(new URL(reconnected.url).searchParams.get("version")).toBe("2");
+    expect(new URL(reconnected.url).searchParams.get("token")).toBe(freshTicket.token);
     reconnected.receive({ ...welcome, hostId: other.id, state: { round: 3 } });
     expect(room.state).toEqual({ round: 3 });
     expect(state).toHaveBeenCalledExactlyOnceWith({ round: 3 }, { round: 3 });
@@ -255,6 +263,87 @@ describe("multiplayer in the shell", () => {
     await vi.advanceTimersByTimeAsync(20_000);
     expect(FakeSocket.instances).toHaveLength(3);
     expect(disconnect).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries unavailable or mismatched refreshes and ignores a ticket arriving after leave", async () => {
+    vi.useFakeTimers();
+    const { sdk, reply, lastRequest, receive } = await shell();
+    const opened = sdk.multiplayer.joinRoom(ticket.code);
+    reply("multiplayer.joinRoom", ticket);
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSocket.instances[0].receive(welcome);
+    const room = (await opened)!;
+    FakeSocket.instances[0].close();
+    await vi.advanceTimersByTimeAsync(250);
+    const first = lastRequest().requestId;
+    receive({
+      ...envelope, type: "shell.response", requestId: first, method: "multiplayer.joinRoom",
+      ok: false, error: { code: "UNAVAILABLE", message: "Try again" },
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(lastRequest().requestId).not.toBe(first);
+    expect(FakeSocket.instances).toHaveLength(1);
+    for (const [mismatch, delay] of [
+      [{ roomId: "other-room" }, 1_000], [{ playerId: "other-player" }, 2_000], [{ code: "OTHER" }, 2_000],
+    ] as const) {
+      const requestId = lastRequest().requestId;
+      reply("multiplayer.joinRoom", { ...freshTicket, ...mismatch });
+      await vi.advanceTimersByTimeAsync(delay);
+      expect(lastRequest().requestId).not.toBe(requestId);
+      expect(FakeSocket.instances).toHaveLength(1);
+    }
+    receive({
+      ...envelope, type: "shell.response", requestId: lastRequest().requestId, method: "multiplayer.joinRoom",
+      ok: false, error: { code: "MULTIPLAYER_UNAVAILABLE", message: "Try again" },
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    room.leave();
+    reply("multiplayer.joinRoom", freshTicket);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(FakeSocket.instances).toHaveLength(1);
+  });
+
+  it.each(["ROOM_NOT_FOUND", "ROOM_FULL", "ROOM_LOCKED"])("ends reconnect immediately on %s", async (code) => {
+    vi.useFakeTimers();
+    const { sdk, post, reply, lastRequest, receive } = await shell();
+    const report = vi.fn();
+    sdk.on("game.error", report);
+    const opened = sdk.multiplayer.createRoom();
+    reply("multiplayer.createRoom", ticket);
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSocket.instances[0].receive(welcome);
+    await opened;
+    FakeSocket.instances[0].close();
+    await vi.advanceTimersByTimeAsync(250);
+    const error = { code, message: "Cannot rejoin room" };
+    receive({ ...envelope, type: "shell.response", requestId: lastRequest().requestId, method: "multiplayer.joinRoom", ok: false, error });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(report).toHaveBeenCalledExactlyOnceWith({ type: "game.error", error });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(post).toHaveBeenCalledTimes(3);
+    expect(FakeSocket.instances).toHaveLength(1);
+  });
+
+  it("bounds the reconnect window even while a refresh request is pending", async () => {
+    vi.useFakeTimers();
+    const { sdk, reply } = await shell();
+    const report = vi.fn();
+    sdk.on("game.error", report);
+    const opened = sdk.multiplayer.createRoom();
+    reply("multiplayer.createRoom", ticket);
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSocket.instances[0].receive(welcome);
+    await opened;
+    FakeSocket.instances[0].close();
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(report).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(report).toHaveBeenCalledExactlyOnceWith({
+      type: "game.error", error: { code: "ROOM_CONNECTION_FAILED", message: "Could not connect to the multiplayer room." },
+    });
+    reply("multiplayer.joinRoom", freshTicket);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeSocket.instances).toHaveLength(1);
   });
 
   it("rejects a rejected or abandoned welcome, and bounds connection attempts", async () => {

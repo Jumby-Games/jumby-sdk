@@ -2,9 +2,7 @@
 
 Shared v1 protocol for the `postMessage` bridge between a Jumby game and its player shell. There are no runtime dependencies.
 
-```sh
-npm install @jumby/protocol
-```
+The package is not on the public npm registry. [Build the workspace from source](../../README.md#development); this package emits ESM, CommonJS, and TypeScript declarations in `packages/protocol/dist/`. The SDK's standalone browser bundle already includes the protocol.
 
 Use `isGameToShellMessage(event.data)` in the shell and `isShellToGameMessage(event.data)` in the game. These are runtime guards that narrow unknown input to the corresponding discriminated message union; they do not verify browser origins or authorize requests.
 
@@ -25,15 +23,63 @@ Every message has `channel: BRIDGE_CHANNEL` (`"jumby"`) and `protocolVersion: PR
 | Shell → game | `shell.playtest` | Send a playtest command (`playtest.getState`, `playtest.jumpToLevel`, `playtest.unlockAll`, `playtest.resetProgress`, `playtest.grantCurrency`) with a `commandId`. |
 | Game → shell | `sdk.playtest.result` | Acknowledge a playtest command with `{ ok: true, state? }` or `{ ok: false, error }`. |
 
-`BridgeOperations` defines parameter and result contracts for analytics, both ad requests, all four save operations, player login/profile, share URLs/parameters, and leaderboard submission/query. Each granted capability is named after the allowed method. Analytics properties and save values use finite JSON data (no cycles, sparse arrays, or more than 64 nested containers). `save.set` and found `save.get` results can carry a positive `schemaVersion` (defaults to 1); `save.getAll` returns keyed `SaveEntry` records with explicit versions.
+### Correlating messages
+
+- The shell echoes the initialization `requestId` in `shell.initialize.result`. On success it returns `{ ok: true, session, capabilities }`; the game checks that `session.gameId` matches what it requested. On rejection the shell returns `{ ok: false, error }`, where `error` is `{ code, message }`.
+- After initialization, every bridge message carries the active `sessionId`. For a feature request, echo the exact `requestId`, `sessionId`, and `method` on both progress and final response. Progress is an optional ad-start notification; it does not complete the request. Only the final `{ ok: true, result }` or `{ ok: false, error }` does.
+- Playtest is separate from feature requests. After granting `"playtest"`, send commands with a `commandId` and a typed `command` object. The result echoes `commandId`, `sessionId`, and the command's **type string** in `command`. An unsolicited `sdk.playtest.state` snapshot has no command ID.
+
+### Playtest command payloads
+
+| `command.type` | Additional fields |
+| --- | --- |
+| `playtest.getState` | None. Reads the snapshot, whose `levels` and `economy` sections are optional. |
+| `playtest.jumpToLevel` | `levelId: string`. Requires a game callback. |
+| `playtest.unlockAll` | None. Enables the SDK's Playtest unlock override. |
+| `playtest.resetProgress` | `scope?: "all" \| "levels" \| "economy"`. Defaults to `"all"`. |
+| `playtest.grantCurrency` | `currency: string` and `amount: number` (a positive safe integer). |
+
+Limit this capability to Playtest shells. Use `isPlaytestCommand` and `isPlaytestState` when validating the command or snapshot by itself.
+
+## Bridge operations
+
+`BridgeOperations` maps each method to its request `params` and successful response `result`. The method name is the capability name. Errors use a failed response rather than an alternate success type.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `analytics.track` | `{ name, properties?: Record<string, JsonValue> }` | `null` |
+| `ads.showCommercial` | `null` | `{ completed: boolean }` |
+| `ads.showRewarded` | `null` or `{ placement?: string }` | `{ completed: boolean }` |
+| `save.get` | `{ key }` | `{ found: false }` or `{ found: true, value: JsonValue, schemaVersion? }` |
+| `save.set` | `{ key, value: JsonValue, schemaVersion? }` | `null` |
+| `save.delete` | `{ key }` | `null` |
+| `save.getAll` | `null` | `Record<string, SaveEntry>` |
+| `player.login` | `null` | `{ signedIn: boolean }` |
+| `player.getProfile` | `null` | `PlayerProfile` or `null` |
+| `share.createUrl` | `{ params: Record<string, string> }` | `{ url: string }` |
+| `share.getParam` | `{ name }` | `{ value: string \| null }` |
+| `leaderboards.submitScore` | `{ leaderboardId, periodKey?, score: number }` | `null` |
+| `leaderboards.getTopScores` | `{ leaderboardId, periodKey?, limit?: number }` | `LeaderboardEntry[]` |
+| `leaderboards.getPlayerRank` | `{ leaderboardId, periodKey? }` | `LeaderboardEntry` or `null` |
+| `multiplayer.createRoom` | `{ maxPlayers?, isPublic?, metadata? }` | `MultiplayerRoomTicket` |
+| `multiplayer.joinRoom` | `{ codeOrRoomId }` | `MultiplayerRoomTicket` |
+| `multiplayer.quickMatch` | `{ maxPlayers?, metadata? }` | `MultiplayerRoomTicket` |
+| `multiplayer.listRooms` | `null` | `{ rooms: MultiplayerRoomListing[] }` |
+
+Identifiers, keys, names, and period keys in the table are strings. `isJsonValue` accepts finite JSON data (no cycles, sparse arrays, or more than 64 nested containers). `SaveEntry` is `{ value: JsonValue, schemaVersion: number }`. Save schema versions are positive integers; the SDK treats a missing version on a found `save.get` result as `1`. `LeaderboardEntry` is `{ rank: number, score: number, player: PlayerProfile }`; `PlayerProfile` contains `playerId`, `displayName`, and a nullable `avatarUrl`.
 
 Return an opaque per-game identifier via `PlayerProfile.playerId`, not a global user identifier. After successful login, the SDK reloads the game and will handshake again. Return `UNAVAILABLE` or `NOT_IMPLEMENTED` for optional operations the shell cannot service, and use distinct errors for rejected or invalid requests.
 
-### Multiplayer bridge and WebSocket
+## Multiplayer bridge and WebSocket
 
-Grant `multiplayer.createRoom`, `multiplayer.joinRoom`, `multiplayer.quickMatch`, and `multiplayer.listRooms` as separate capabilities. Create accepts `{ maxPlayers?, isPublic?, metadata? }`, join accepts `{ codeOrRoomId }`, and quick match accepts `{ maxPlayers?, metadata? }`. Each returns a `MultiplayerRoomTicket`: `{ roomId, code, wsUrl, token, shareUrl, playerId }`. List takes `null` and returns `{ rooms: MultiplayerRoomListing[] }`.
+Create, join, and quick match return a `MultiplayerRoomTicket`: `{ roomId, code, wsUrl, token, shareUrl, playerId }`. Room metadata is a `Record<string, JsonValue>`. Room listings include `id`, `code`, `playerCount`, `maxPlayers`, and `metadata`.
 
 The SDK connects directly to the ticket's `wsUrl` with `token` as a query parameter. `MultiplayerClientFrame` and `MultiplayerServerFrame` describe the direct JSON frames; `isMultiplayerClientFrame` and `isMultiplayerServerFrame` validate them at runtime. These frames do not use a bridge envelope. The service authorizes each ticket and enforces game isolation, presence, and room limits.
+
+| Direction | Frame types |
+| --- | --- |
+| Game → service | `send` (optionally targeted), `set_state`, `set_player_state`, `lock`, `ping` |
+| Service → game | `welcome` (initial room snapshot), `message`, `state_changed`, `players_changed`, `host_changed`, `error`, `pong` |
 
 ## Shell integration
 
@@ -42,3 +88,5 @@ The SDK connects directly to the ticket's `wsUrl` with `token` as a query parame
 3. Check that each later message belongs to that iframe's active game session. For feature requests, enforce the granted capability, server-side authorization, and applicable rate/data limits before executing the operation. Treat game messages as untrusted even after initialization.
 
 This bridge requires a verifiable, non-opaque iframe origin. Keep untrusted game code on a separate origin from the shell and its credentials, and do not relax origin or sandbox checks to make a deployment work.
+
+See [Iframe bridge](https://docs.jumby.games/iframe-bridge/) for platform integration notes and the [SDK reference](../game-sdk/README.md) for the public game-facing API.

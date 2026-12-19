@@ -1,9 +1,9 @@
-import { isJsonValue, isSaveEntries, isSchemaVersion, type JsonValue, type SaveEntry } from "@jumby/protocol";
+import { MAX_COMPRESSED_SAVE_BYTES, isIdentifier, isJsonValue, isSaveEntries, isSchemaVersion, type JsonValue, type SaveEntry } from "@jumby/protocol";
 import { gzipSync, strToU8 } from "fflate";
 import { JumbyError } from "./error";
 import type { Jumby } from "./index";
 
-export const MAX_COMPRESSED_SAVE_BYTES = 1_000_000;
+export { MAX_COMPRESSED_SAVE_BYTES } from "@jumby/protocol";
 
 export interface SaveOptions {
   schemaVersion?: number;
@@ -26,7 +26,7 @@ function serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
 }
 
 function checkKey(key: string) {
-  if (typeof key !== "string" || !key.trim()) throw new JumbyError("INVALID_SAVE_KEY", "A save key is required.");
+  if (!isIdentifier(key)) throw new JumbyError("INVALID_SAVE_KEY", "A save key must be a 1–80 character identifier.");
 }
 
 function encodeValue(value: JsonValue): JsonValue {
@@ -70,7 +70,7 @@ export function createSave(sdk: Jumby) {
   let remoteActive = false;
   const configure = (options?: SaveOptions) => {
     const candidate = options?.schemaVersion ?? 1;
-    if (!isSchemaVersion(candidate)) throw new JumbyError("INVALID_SAVE_VERSION", "Save schemaVersion must be a positive integer.");
+    if (!isSchemaVersion(candidate)) throw new JumbyError("INVALID_SAVE_VERSION", "Save schemaVersion must be a positive 32-bit integer.");
     version = candidate;
     migrate = options?.migrate;
     localOnly = false;
@@ -90,7 +90,7 @@ export function createSave(sdk: Jumby) {
         remoteActive = true;
         return result;
       } catch (error) {
-        if (remoteActive || !(error instanceof JumbyError) ||
+        if (sdk.strict || remoteActive || !(error instanceof JumbyError) ||
           !["UNAVAILABLE", "NOT_IMPLEMENTED", "UNSUPPORTED_CAPABILITY"].includes(error.code)) throw error;
         localOnly = true;
       }

@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BRIDGE_CHANNEL, PROTOCOL_VERSION, isGameToShellMessage } from "@jumby/protocol";
-import { DEFAULT_SHELL_ORIGIN, Jumby, SDK_VERSION } from "./index";
+import { DEFAULT_SHELL_ORIGIN, Jumby, SDK_VERSION, type InitializeOptions } from "./index";
 
 const origin = "https://preview.example";
 const envelope = { channel: BRIDGE_CHANNEL, protocolVersion: PROTOCOL_VERSION };
@@ -31,8 +31,8 @@ describe("Jumby in an embedded game", () => {
     return message;
   }
 
-  function begin(timeoutMs = 1_000) {
-    const promise = sdk.initialize({ gameId: session.gameId, shellOrigin: origin, timeoutMs });
+  function begin(timeoutMs = 1_000, options: Partial<InitializeOptions> = {}) {
+    const promise = sdk.initialize({ gameId: session.gameId, shellOrigin: origin, timeoutMs, ...options });
     const { requestId } = sent("sdk.initialize");
     return {
       promise,
@@ -81,6 +81,7 @@ describe("Jumby in an embedded game", () => {
   });
 
   it("uses the default shell origin if none is configured", async () => {
+    expect(DEFAULT_SHELL_ORIGIN).toBe("https://jumby.games");
     const promise = sdk.initialize({ gameId: session.gameId });
     const { requestId } = sent("sdk.initialize");
     expect(post.mock.calls[0]?.[1]).toBe(DEFAULT_SHELL_ORIGIN);
@@ -254,6 +255,56 @@ describe("Jumby in an embedded game", () => {
     await expect(write).resolves.toBeUndefined();
     await expect(sdk.save.get("fallback")).resolves.toBe(9);
     expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("handles unavailable shell calls with strict=%s", async (strict) => {
+    const onDiagnostic = vi.fn();
+    const { promise, reply } = begin(undefined, { strict, onDiagnostic });
+    receive({ ...reply, capabilities: ["leaderboards.getTopScores"] });
+    await promise;
+    const unavailable = { code: "NOT_IMPLEMENTED", message: "Leaderboards unavailable" };
+    const respond = (response: object) => receive({
+      ...envelope, type: "shell.response", requestId: sent("sdk.request").requestId, sessionId,
+      method: "leaderboards.getTopScores", ...response,
+    });
+    const empty = sdk.leaderboards.getTopScores("board");
+    respond({ ok: true, result: [] });
+    await expect(empty).resolves.toEqual([]);
+    expect(onDiagnostic).not.toHaveBeenCalled();
+
+    const scores = sdk.leaderboards.getTopScores("board");
+    respond({ ok: false, error: unavailable });
+    if (strict) {
+      await expect(scores).rejects.toMatchObject(unavailable);
+      expect(onDiagnostic).not.toHaveBeenCalled();
+    } else {
+      await expect(scores).resolves.toEqual([]);
+      expect(onDiagnostic).toHaveBeenCalledExactlyOnceWith({
+        method: "leaderboards.getTopScores", mode: "shell", ...unavailable,
+      });
+    }
+  });
+
+  it("does not fall back to local storage when an advertised cloud save fails in strict mode", async () => {
+    const { promise, reply } = begin(undefined, { strict: true });
+    receive({ ...reply, capabilities: ["save.get", "save.set", "save.delete", "save.getAll"] });
+    await promise;
+    const write = sdk.save.set("strict-save", 9);
+    const unavailable = { code: "UNAVAILABLE", message: "Saves unavailable" };
+    const failed = expect(write).rejects.toMatchObject(unavailable);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    receive({
+      ...envelope, type: "shell.response", requestId: sent("sdk.request").requestId, sessionId,
+      method: "save.set", ok: false, error: unavailable,
+    });
+    await failed;
+    const read = sdk.save.get("strict-save");
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(3));
+    receive({
+      ...envelope, type: "shell.response", requestId: sent("sdk.request").requestId, sessionId,
+      method: "save.get", ok: true, result: { found: false },
+    });
+    await expect(read).resolves.toBeUndefined();
   });
 
   it("does not move a remote economy transaction to local storage after reading the cloud state", async () => {

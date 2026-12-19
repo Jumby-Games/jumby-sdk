@@ -390,8 +390,60 @@ function isBridgeMethod(value: unknown): value is BridgeMethod {
   return typeof value === "string" && Object.prototype.hasOwnProperty.call(methods, value);
 }
 
-export function isSchemaVersion(value: unknown): value is number {
+export const IDENTIFIER_PATTERN = /^[a-zA-Z0-9_.-]{1,80}$/;
+export const MAX_ANALYTICS_PROPERTIES_CHARS = 8_192;
+export const MAX_SCHEMA_VERSION = 2_147_483_647;
+export const MAX_COMPRESSED_SAVE_BYTES = 1_000_000;
+export const MAX_LEADERBOARD_LIMIT = 100;
+export const MAX_LEADERBOARD_SCORE = 1e12;
+
+export function isIdentifier(value: unknown): value is string {
+  return typeof value === "string" && IDENTIFIER_PATTERN.test(value);
+}
+
+export function isAnalyticsProperties(value: unknown): value is Record<string, JsonValue> {
+  if (!isRecord(value) || !isJsonValue(value)) return false;
+  try {
+    return JSON.stringify(value).length <= MAX_ANALYTICS_PROPERTIES_CHARS;
+  } catch {
+    return false;
+  }
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+export function isSchemaVersion(value: unknown): value is number {
+  return isPositiveSafeInteger(value) && value <= MAX_SCHEMA_VERSION;
+}
+
+export function isLeaderboardLimit(value: unknown): value is number {
+  return isPositiveSafeInteger(value) && value <= MAX_LEADERBOARD_LIMIT;
+}
+
+export function isLeaderboardScore(value: unknown): value is number {
+  return isFiniteNumber(value) && Math.abs(value) <= MAX_LEADERBOARD_SCORE;
+}
+
+export function resolveLeaderboardPeriod(input = "all", now = new Date()): string | undefined {
+  if (input === "all") return "all";
+  if (input === "daily") return `daily:${now.toISOString().slice(0, 10)}`;
+  if (input === "weekly") {
+    const monday = new Date(now);
+    monday.setUTCDate(now.getUTCDate() - ((now.getUTCDay() + 6) % 7));
+    return `weekly:${monday.toISOString().slice(0, 10)}`;
+  }
+  const match = /^(daily|weekly):(\d{4}-\d{2}-\d{2})$/.exec(input);
+  if (!match?.[2]) return undefined;
+  const date = new Date(`${match[2]}T00:00:00Z`);
+  if (!Number.isFinite(date.valueOf()) || date.toISOString().slice(0, 10) !== match[2]) return undefined;
+  if (match[1] === "weekly" && date.getUTCDay() !== 1) return undefined;
+  return input;
+}
+
+export function isLeaderboardPeriodKey(value: unknown): value is string {
+  return typeof value === "string" && resolveLeaderboardPeriod(value) !== undefined;
 }
 
 export function isSaveEntries(value: unknown): value is Record<string, SaveEntry> {
@@ -404,12 +456,12 @@ function isFiniteNumber(value: unknown): value is number {
 }
 
 function isLeaderboardEntry(value: unknown): value is LeaderboardEntry {
-  return isRecord(value) && isSchemaVersion(value.rank) && isFiniteNumber(value.score) && isPlayerProfile(value.player);
+  return isRecord(value) && isPositiveSafeInteger(value.rank) && isFiniteNumber(value.score) && isPlayerProfile(value.player);
 }
 
 function isLeaderboardQuery(value: unknown): value is Record<string, unknown> & LeaderboardQuery {
-  return isRecord(value) && isNonemptyString(value.leaderboardId) &&
-    (value.periodKey === undefined || isNonemptyString(value.periodKey));
+  return isRecord(value) && isIdentifier(value.leaderboardId) &&
+    (value.periodKey === undefined || isLeaderboardPeriodKey(value.periodKey));
 }
 
 function isMultiplayerState(value: unknown): value is MultiplayerState {
@@ -417,7 +469,7 @@ function isMultiplayerState(value: unknown): value is MultiplayerState {
 }
 
 function isMaxPlayers(value: unknown): value is number {
-  return isSchemaVersion(value) && value <= 16;
+  return isPositiveSafeInteger(value) && value <= 16;
 }
 
 export function isMultiplayerMatchOptions(value: unknown): value is MultiplayerMatchOptions {
@@ -440,7 +492,7 @@ function isWebSocketUrl(value: unknown): value is string {
   }
 }
 
-function isMultiplayerRoomTicket(value: unknown): value is MultiplayerRoomTicket {
+export function isMultiplayerRoomTicket(value: unknown): value is MultiplayerRoomTicket {
   return isRecord(value) && isNonemptyString(value.roomId) && isNonemptyString(value.code) &&
     isWebSocketUrl(value.wsUrl) && isNonemptyString(value.token) && isHttpUrl(value.shareUrl) &&
     isNonemptyString(value.playerId);
@@ -502,8 +554,8 @@ export function isMultiplayerServerFrame(value: unknown): value is MultiplayerSe
 function isRequestParams(method: BridgeMethod, value: unknown): boolean {
   switch (method) {
     case "analytics.track":
-      return isRecord(value) && isNonemptyString(value.name) &&
-        (value.properties === undefined || (isRecord(value.properties) && isJsonValue(value.properties)));
+      return isRecord(value) && isIdentifier(value.name) &&
+        (value.properties === undefined || isAnalyticsProperties(value.properties));
     case "ads.showRewarded":
       return value === null || (isRecord(value) && (value.placement === undefined || isNonemptyString(value.placement)));
     case "ads.showCommercial":
@@ -514,18 +566,18 @@ function isRequestParams(method: BridgeMethod, value: unknown): boolean {
       return value === null;
     case "save.get":
     case "save.delete":
-      return isRecord(value) && isNonemptyString(value.key);
+      return isRecord(value) && isIdentifier(value.key);
     case "save.set":
-      return isRecord(value) && isNonemptyString(value.key) && isJsonValue(value.value) &&
+      return isRecord(value) && isIdentifier(value.key) && isJsonValue(value.value) &&
         (value.schemaVersion === undefined || isSchemaVersion(value.schemaVersion));
     case "share.createUrl":
       return isRecord(value) && isRecord(value.params) && Object.values(value.params).every((entry) => typeof entry === "string");
     case "share.getParam":
       return isRecord(value) && isNonemptyString(value.name);
     case "leaderboards.submitScore":
-      return isLeaderboardQuery(value) && isFiniteNumber(value.score);
+      return isLeaderboardQuery(value) && isLeaderboardScore(value.score);
     case "leaderboards.getTopScores":
-      return isLeaderboardQuery(value) && (value.limit === undefined || isSchemaVersion(value.limit));
+      return isLeaderboardQuery(value) && (value.limit === undefined || isLeaderboardLimit(value.limit));
     case "leaderboards.getPlayerRank":
       return isLeaderboardQuery(value);
     case "multiplayer.createRoom":
@@ -632,7 +684,7 @@ export function isPlaytestCommand(value: unknown): value is PlaytestCommand {
     case "playtest.resetProgress":
       return value.scope === undefined || value.scope === "all" || value.scope === "levels" || value.scope === "economy";
     case "playtest.grantCurrency":
-      return isNonemptyString(value.currency) && isSchemaVersion(value.amount);
+      return isNonemptyString(value.currency) && isPositiveSafeInteger(value.amount);
   }
 }
 

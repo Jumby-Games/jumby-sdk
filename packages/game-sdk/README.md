@@ -24,7 +24,7 @@ The default and named `jumby` exports are the same singleton. Import `Jumby` and
 
 | API | Behavior |
 | --- | --- |
-| `initialize({ gameId, shellOrigin?, timeoutMs?, save? })` | Returns `Promise<SessionContext>`. Supply a nonblank `gameId`; use your assigned ID in Jumby. Always pass the trusted shell origin: `https://jumby.games` for live play or the actual shell origin for Playtest. It must be an HTTP(S) origin with any nondefault port and no path or trailing slash. The SDK's default, `https://jumby.gg`, is not the current live player. `timeoutMs` defaults to 5,000 ms for the handshake and ordinary requests. `save` configures [save migrations](#saves-and-economy). |
+| `initialize({ gameId, shellOrigin?, timeoutMs?, save?, strict?, diagnostics?, onDiagnostic? })` | Returns `Promise<SessionContext>`. Supply a nonblank `gameId`; use your assigned ID in Jumby. The default shell origin is `https://jumby.games`. Pass the actual trusted shell origin for Playtest or other embeds. It must be an HTTP(S) origin with any nondefault port and no path or trailing slash. `timeoutMs` defaults to 5,000 ms for the handshake and ordinary requests. `save` configures [save migrations](#saves-and-economy). |
 | `mode`, `gameId`, `session` | `mode` is `"standalone"` in a top-level tab or `"shell"` after the iframe handshake. All three properties are `undefined` before initialization. A session has a `gameId` and `sessionId` and may include `locale`, `player`, and `profile`. No credentials are exposed. |
 | `capabilities`, `hasCapability(name)` | Read-only granted capability names, empty before initialization and in standalone mode. Feature capabilities use wire method names such as `ads.showRewarded`. |
 | `use({ create(sdk) { … } })` | Invokes your module factory with the current `Jumby` instance and returns what it creates. The built-in modules below are already present. |
@@ -54,7 +54,7 @@ Call `ready()` once, before `start()`. After `over()`, report a new run with `re
 
 Prefer the feature modules below for built-in fallbacks. `request(method, params, options?)` calls a typed [wire operation](../protocol/README.md#bridge-operations) directly and rejects with `UNSUPPORTED_CAPABILITY` when the method was not granted. `options.timeoutMs` can extend the session's request timeout; `options.onStart` is used only for ad progress acknowledgments.
 
-The SDK throws or rejects with `JumbyError` (`code` and `message`) for bridge and SDK validation failures. Catch rejected promises even when listening for `game.error`: that event covers initialization failures, shell error notifications, reported game errors, and certain callback or multiplayer failures, not every rejected operation.
+The SDK throws or rejects with `JumbyError` (typed `code` and `message`) for bridge and SDK validation failures. Use `isJumbyError(error, code?)` or `JumbyError.is(error, code?)` to narrow a caught value. Catch rejected promises even when listening for `game.error`: that event covers initialization failures, shell error notifications, reported game errors, and certain callback or multiplayer failures, not every rejected operation.
 
 | Code | What to check |
 | --- | --- |
@@ -64,6 +64,10 @@ The SDK throws or rejects with `JumbyError` (`code` and `message`) for bridge an
 | `INVALID_LIFECYCLE`, `INVALID_MESSAGE` | Check event order and validate the payload. |
 
 ## Optional features
+
+The defaults below are fail-open for unavailable capabilities. To surface those failures during local development or Playtest, initialize with `strict: true`; optional shell calls reject instead of returning a fallback, and an unavailable cloud save request does not switch to local storage. An unadvertised cloud save store still uses local storage. Read `jumby.strict` for the current setting.
+
+To keep optional fallbacks but see when they happen, pass `onDiagnostic` to receive `{ method, code, message, mode }`, or use `diagnostics: true` to log them with `console.warn` when no callback is provided.
 
 | Module | Methods and unavailable behavior |
 | --- | --- |
@@ -139,7 +143,7 @@ Room properties include `id`, `code`, `shareUrl`, `selfId`, `isHost`, `players`,
 
 Every room subscription returns an unsubscribe function.
 
-In the shell, room entry resolves after the direct WebSocket's welcome. The SDK pings the connection and retries temporary disconnects with backoff using the same ticket for up to ten seconds. `onDisconnect(reason)` reports the start of an outage; actions during an outage throw rather than queue. After reconnect, the room refreshes its snapshots and notifies state and player subscribers. Server errors on an open room and terminal reconnect failures emit `game.error`. Call `room.leave()` or `jumby.dispose()` to stop reconnecting and release resources.
+In the shell, room entry resolves after the direct WebSocket's welcome. The SDK pings the connection and retries temporary disconnects with backoff for up to ten seconds, refreshing the room ticket before reconnecting. `onDisconnect(reason)` reports the start of an outage; actions during an outage throw rather than queue. After reconnect, the room refreshes its snapshots and notifies state and player subscribers. Server errors on an open room and terminal reconnect failures emit `game.error`. Call `room.leave()` or `jumby.dispose()` to stop reconnecting and release resources.
 
 For local development, open two top-level browser tabs on the same localhost origin and initialize both with the same game ID. Create in one and join by code or invite in the other. The browser's `BroadcastChannel` provides local rooms and host handoff on leave or navigation, without a backend. It is a development mock, not a production transport.
 

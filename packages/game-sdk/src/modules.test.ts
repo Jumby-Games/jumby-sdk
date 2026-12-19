@@ -2,7 +2,7 @@
 
 import type { JsonValue } from "@jumby/protocol";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import defaultJumby, { Jumby, jumby } from "./index";
+import defaultJumby, { Jumby, JumbyError, isJumbyError, jumby, type JumbyErrorCode } from "./index";
 
 const instances: Jumby[] = [];
 
@@ -83,6 +83,47 @@ describe("standalone SDK", () => {
     expect(new URL((await sdk.share.createUrl({ invite: "one two" }))!).searchParams.get("invite")).toBe("one two");
   });
 
+  it("offers strict typed errors for unavailable features without disabling standalone saves", async () => {
+    const sdk = new Jumby();
+    instances.push(sdk);
+    expect(sdk.strict).toBe(false);
+    const onDiagnostic = vi.fn();
+    await sdk.initialize({ gameId: "strict", strict: true, onDiagnostic });
+    expect(sdk.strict).toBe(true);
+    const error: unknown = await sdk.player.login().catch((failure: unknown) => failure);
+    expect(JumbyError.is(error)).toBe(true);
+    expect(isJumbyError(error, "UNSUPPORTED_CAPABILITY")).toBe(true);
+    expect(isJumbyError(error, "TIMEOUT")).toBe(false);
+    expect(isJumbyError({ code: "UNSUPPORTED_CAPABILITY" })).toBe(false);
+    expectTypeOf<JumbyError["code"]>().toEqualTypeOf<JumbyErrorCode>();
+    expect(isJumbyError(new JumbyError("FUTURE_CODE", "New backend error"), "FUTURE_CODE")).toBe(true);
+    expect(onDiagnostic).not.toHaveBeenCalled();
+    await sdk.save.set("standalone", true);
+    await expect(sdk.save.get("standalone")).resolves.toBe(true);
+  });
+
+  it("reports diagnostics only when opted in and prefers a callback over console output", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const quiet = await local("quiet");
+    await expect(quiet.player.login()).resolves.toBe(false);
+    expect(warn).not.toHaveBeenCalled();
+
+    const logging = new Jumby();
+    const observing = new Jumby();
+    instances.push(logging, observing);
+    const onDiagnostic = vi.fn(() => { throw new Error("diagnostic callback failed"); });
+    await logging.initialize({ gameId: "logging", diagnostics: true });
+    await observing.initialize({ gameId: "observing", diagnostics: true, onDiagnostic });
+    const diagnostic = {
+      method: "leaderboards.getTopScores", code: "UNSUPPORTED_CAPABILITY", mode: "standalone",
+      message: "The Jumby shell has not granted leaderboards.getTopScores.",
+    };
+    await expect(logging.leaderboards.getTopScores("board")).resolves.toEqual([]);
+    await expect(observing.leaderboards.getTopScores("board")).resolves.toEqual([]);
+    expect(warn).toHaveBeenCalledExactlyOnceWith("[Jumby]", diagnostic);
+    expect(onDiagnostic).toHaveBeenCalledExactlyOnceWith(diagnostic);
+  });
+
   it("persists explicitly, isolates games, migrates on read and supports deletion", async () => {
     const before = await local("migration");
     await before.save.set("progress", 7);
@@ -96,6 +137,21 @@ describe("standalone SDK", () => {
     await after.save.delete("progress");
     expect(Object.entries(await after.save.getAll())).toEqual([["__proto__", { level: "safe key" }]]);
     await expect((await local("other")).save.get("progress")).resolves.toBeUndefined();
+  });
+
+  it("rejects invalid analytics, leaderboard, and save inputs before applying standalone fallbacks", async () => {
+    const sdk = await local("validation");
+    await expect(sdk.analytics.track("")).rejects.toMatchObject({ code: "INVALID_EVENT" });
+    await expect(sdk.analytics.track("valid", { text: "x".repeat(8_192) })).rejects.toMatchObject({ code: "INVALID_EVENT" });
+    await expect(sdk.leaderboards.submitScore("bad board", 0)).rejects.toMatchObject({ code: "INVALID_BOARD" });
+    await expect(sdk.leaderboards.submitScore("board", 1e12 + 1)).rejects.toMatchObject({ code: "INVALID_SCORE" });
+    await expect(sdk.leaderboards.getTopScores("board", { limit: 101 })).rejects.toMatchObject({ code: "INVALID_LIMIT" });
+    await expect(sdk.leaderboards.getPlayerRank("board", "weekly:2024-03-05")).rejects.toMatchObject({ code: "INVALID_PERIOD" });
+    await expect(sdk.leaderboards.getTopScores("board", { limit: 100, periodKey: "daily:2024-02-29" })).resolves.toEqual([]);
+    await expect(sdk.save.get("bad key")).rejects.toMatchObject({ code: "INVALID_SAVE_KEY" });
+    await expect(sdk.save.set("_save-1.0", null)).resolves.toBeUndefined();
+    await expect(sdk.save.delete("a".repeat(81))).rejects.toMatchObject({ code: "INVALID_SAVE_KEY" });
+    await expect(local("bad-schema", { schemaVersion: 2_147_483_648 })).rejects.toMatchObject({ code: "INVALID_SAVE_VERSION" });
   });
 
   it("returns typed saves and preserves the default JSON type", async () => {

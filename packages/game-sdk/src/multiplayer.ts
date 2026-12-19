@@ -50,7 +50,8 @@ export function createMultiplayer(sdk: Jumby, optional: OptionalRequest, reportE
   }
 
   function openRemote(ticket: MultiplayerRoomTicket | undefined): Promise<MultiplayerRoom> | null {
-    return disposed || !ticket ? null : newRoom(ticket.shareUrl, (room) => connectRoom(room, ticket));
+    return disposed || !ticket ? null : newRoom(ticket.shareUrl, (room) =>
+      connectRoom(room, ticket, () => optional("multiplayer.joinRoom", { codeOrRoomId: ticket.roomId })));
   }
 
   function localGame(): string | undefined {

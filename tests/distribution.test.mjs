@@ -36,7 +36,7 @@ test("the classic browser script exposes window.JumbySDK without imports", async
     const sdk = new Jumby();
     assert.equal(typeof sdk.initialize, "function");
     assert.equal(typeof sdk.multiplayer.createRoom, "function");
-    assert.equal(DEFAULT_SHELL_ORIGIN, "https://jumby.gg");
+    assert.equal(DEFAULT_SHELL_ORIGIN, "https://jumby.games");
     sdk.dispose();
   } finally {
     window.close();

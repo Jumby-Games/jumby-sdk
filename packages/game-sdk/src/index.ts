@@ -14,7 +14,7 @@ import {
   type ShellControlEvent,
 } from "@jumby/protocol";
 import { version } from "../package.json";
-import { JumbyError } from "./error";
+import { JumbyError, type JumbyDiagnostic } from "./error";
 import { Lifecycle, lockFrameScroll } from "./lifecycle";
 import { createModules } from "./modules";
 import type { SaveOptions } from "./save";
@@ -24,7 +24,7 @@ export type {
   GameLifecycleEvent, PlaytestCommand, PlaytestCommandType, PlaytestEconomySnapshot, PlaytestLevelInfo,
   PlaytestLevelMode, PlaytestLevelsSnapshot, PlaytestLevelStatus, PlaytestResetScope, PlaytestState, SessionContext,
 } from "@jumby/protocol";
-export { JumbyError } from "./error";
+export { JumbyError, isJumbyError, type JumbyDiagnostic, type JumbyErrorCode } from "./error";
 export type { SaveOptions } from "./save";
 export type { EconomyState, PurchaseItemOptions } from "./economy";
 export type {
@@ -37,7 +37,7 @@ export type {
 } from "./multiplayer";
 export type { Playtest, PlaytestCurrencyGrant, PlaytestHandlers } from "./playtest";
 export const SDK_VERSION = version;
-export const DEFAULT_SHELL_ORIGIN = "https://jumby.gg";
+export const DEFAULT_SHELL_ORIGIN = "https://jumby.games";
 const DEFAULT_TIMEOUT_MS = 5_000;
 const envelope = { channel: BRIDGE_CHANNEL, protocolVersion: PROTOCOL_VERSION };
 
@@ -46,6 +46,9 @@ export interface InitializeOptions {
   shellOrigin?: string;
   timeoutMs?: number;
   save?: SaveOptions;
+  strict?: boolean;
+  diagnostics?: boolean;
+  onDiagnostic?: (diagnostic: JumbyDiagnostic) => void;
 }
 
 export interface JumbyModule<T> {
@@ -101,6 +104,8 @@ export class Jumby {
   readonly #pending = new Map<string, PendingRequest>();
   #handshake?: Handshake;
   #session?: SessionContext;
+  #strict = false;
+  #onDiagnostic?: InitializeOptions["onDiagnostic"];
   #capabilities: readonly string[] = Object.freeze([]);
   #connection?: { frame: Window; parent: Window; origin: string; timeoutMs: number };
   #disposed = false;
@@ -111,6 +116,13 @@ export class Jumby {
   readonly #modules = createModules(
     this,
     (error) => this.#dispatch({ type: "game.error", error }),
+    (method, { code, message }) => {
+      try {
+        this.#onDiagnostic?.({ method, code, message, mode: this.mode });
+      } catch {
+        // Diagnostics must not interfere with optional fallbacks.
+      }
+    },
     (payload) => {
       if (!this.#connection || !this.#session || this.#disposed || !this.hasCapability(PLAYTEST_CAPABILITY)) return;
       try {
@@ -133,6 +145,10 @@ export class Jumby {
 
   get mode(): "shell" | "standalone" | undefined {
     return this.#session ? (this.#connection ? "shell" : "standalone") : undefined;
+  }
+
+  get strict(): boolean {
+    return this.#strict;
   }
 
   get gameId(): string | undefined {
@@ -164,6 +180,10 @@ export class Jumby {
         throw new JumbyError("INVALID_TIMEOUT", "timeoutMs must be a positive 32-bit integer.");
       }
       this.#modules.configureSave(options.save);
+      this.#strict = options.strict === true;
+      this.#onDiagnostic = options.onDiagnostic ?? (options.diagnostics === true
+        ? (diagnostic) => console.warn("[Jumby]", diagnostic)
+        : undefined);
       if (typeof window === "undefined" || window.parent === window) {
         this.#session = Object.freeze({ gameId: options.gameId, sessionId: `local:${options.gameId}` });
         return this.#session;

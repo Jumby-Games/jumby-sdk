@@ -247,6 +247,14 @@ export function createLevels(
   let touched = false;
   let activeLevelId: string | null = null;
   const overrides = { unlockAll: false, unlocked: new Set<string>() };
+  const checkpoints = new Map<string, {
+    active: Config;
+    value: JsonValue;
+    result: Promise<void>;
+    cancel: () => void;
+  }>();
+  const checkpointKey = (id: string) => JSON.stringify([save.scope(), id]);
+  const cancelCheckpoint = (id: string) => checkpoints.get(checkpointKey(id))?.cancel();
   const update = <T>(action: (value: State) => { value?: State; result: T }) => save.update(key, (raw) => action(state(raw)));
   const read = <T>(action: (value: State) => T) => update((value) => ({ result: action(value) }));
   const context = (id: string) => {
@@ -276,6 +284,7 @@ export function createLevels(
     touched = true;
     const { active, now, today } = context(id);
     const input = metrics === undefined ? undefined : metricInput(active, metrics);
+    cancelCheckpoint(id);
     const record = await update((value) => {
       const before = getRecord(active, value, id, overrides);
       ensurePlayable(before);
@@ -295,23 +304,6 @@ export function createLevels(
       notify();
     }
     return record;
-  }
-
-  async function changeCheckpoint(id: string, checkpoint?: JsonValue) {
-    touched = true;
-    const { active } = context(id);
-    await update((value) => {
-      if (checkpoint !== undefined) {
-        const record = getRecord(active, value, id, overrides);
-        ensurePlayable(record);
-        return { value: withLevel(value, id, { ...saved(value, id), ...record, checkpoint }), result: undefined };
-      }
-      const record = saved(value, id);
-      if (record?.checkpoint === undefined) return { result: undefined };
-      const next = { ...record };
-      delete next.checkpoint;
-      return { value: withLevel(value, id, next), result: undefined };
-    });
   }
 
   async function reward(id: string, options: RewardedOptions | undefined, skip: boolean) {
@@ -436,7 +428,33 @@ export function createLevels(
     },
     async saveCheckpoint(id, checkpoint) {
       if (!isJsonValue(checkpoint)) throw new JumbyError("INVALID_LEVEL_CHECKPOINT", "A checkpoint must be JSON-compatible.");
-      await changeCheckpoint(id, JSON.parse(JSON.stringify(checkpoint)) as JsonValue);
+      const snapshot = JSON.parse(JSON.stringify(checkpoint)) as JsonValue;
+      touched = true;
+      const { active } = context(id);
+      const batchKey = checkpointKey(id);
+      const queued = checkpoints.get(batchKey);
+      if (queued) {
+        queued.active = active;
+        queued.value = snapshot;
+        return queued.result;
+      }
+
+      const remove = () => {
+        if (checkpoints.get(batchKey) !== batch) return false;
+        checkpoints.delete(batchKey);
+        return true;
+      };
+      let cancel!: () => void;
+      const skipped = new Promise<void>((resolve) => { cancel = () => { remove(); resolve(); }; });
+      const write: Promise<void> = save.update(key, (raw) => {
+        const value = state(raw);
+        const record = getRecord(batch.active, value, id, overrides);
+        ensurePlayable(record);
+        return { value: withLevel(value, id, { ...saved(value, id), ...record, checkpoint: batch.value }), result: undefined };
+      }, { start: remove, skipped: undefined });
+      const batch = { active, value: snapshot, cancel, result: Promise.race([write, skipped]).finally(remove) };
+      checkpoints.set(batchKey, batch);
+      return batch.result;
     },
     async getCheckpoint(id) {
       touched = true;
@@ -444,7 +462,16 @@ export function createLevels(
       return read((value) => saved(value, id)?.checkpoint);
     },
     async clearCheckpoint(id) {
-      await changeCheckpoint(id);
+      touched = true;
+      context(id);
+      cancelCheckpoint(id);
+      await update((value) => {
+        const record = saved(value, id);
+        if (record?.checkpoint === undefined) return { result: undefined };
+        const next = { ...record };
+        delete next.checkpoint;
+        return { value: withLevel(value, id, next), result: undefined };
+      });
     },
     async unlockHint(id, options) {
       return reward(id, options, false);

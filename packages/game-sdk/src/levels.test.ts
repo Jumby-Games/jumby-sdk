@@ -139,6 +139,64 @@ describe("levels", () => {
     await expect(reload.getCheckpoint("1")).resolves.toBeUndefined();
   });
 
+  it("writes only the latest queued checkpoint for each level", async () => {
+    const { levels } = await local("checkpoint-batch", { mode: "open", levels: [{ id: "a" }, { id: "b" }] });
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    const latest = { cursor: 3 };
+    const pending = [
+      levels.saveCheckpoint("a", { cursor: 1 }),
+      levels.saveCheckpoint("b", "other"),
+      levels.saveCheckpoint("a", { cursor: 2 }),
+      levels.saveCheckpoint("a", latest),
+    ];
+    latest.cursor = 4;
+    await expect(Promise.all(pending)).resolves.toEqual([undefined, undefined, undefined, undefined]);
+    expect(writes).toHaveBeenCalledTimes(2);
+    await expect(levels.getCheckpoint("a")).resolves.toEqual({ cursor: 3 });
+    await expect(levels.getCheckpoint("b")).resolves.toBe("other");
+  });
+
+  it("validates checkpoint input before coalescing and shares persistence errors", async () => {
+    const { levels } = await local("checkpoint-errors");
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    const pending = [
+      expect(levels.saveCheckpoint("2", 1)).rejects.toMatchObject({ code: "LEVEL_LOCKED" }),
+      expect(levels.saveCheckpoint("2", 2)).rejects.toMatchObject({ code: "LEVEL_LOCKED" }),
+      expect(levels.saveCheckpoint("02", 1)).rejects.toMatchObject({ code: "UNKNOWN_LEVEL" }),
+      expect(levels.saveCheckpoint("2", NaN)).rejects.toMatchObject({ code: "INVALID_LEVEL_CHECKPOINT" }),
+    ];
+    await Promise.all(pending);
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it.each(["complete", "clearCheckpoint"] as const)("lets %s drop queued checkpoints without reading or writing them", async (action) => {
+    const { levels } = await local(`checkpoint-${action}`, { mode: "open", levels: [{ id: "a" }, { id: "b" }] });
+    await levels.saveCheckpoint("a", "previous");
+    const reads = vi.spyOn(Storage.prototype, "getItem");
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    const first = levels.saveCheckpoint("a", "superseded");
+    const other = levels.saveCheckpoint("b", "keep");
+    const latest = levels.saveCheckpoint("a", "preempted");
+    const finish = levels[action]("a");
+    await expect(Promise.all([first, latest])).resolves.toEqual([undefined, undefined]);
+    await Promise.all([finish, other]);
+    expect(reads).toHaveBeenCalledTimes(4);
+    expect(writes).toHaveBeenCalledTimes(2);
+    await expect(levels.getCheckpoint("a")).resolves.toBeUndefined();
+    await expect(levels.getCheckpoint("b")).resolves.toBe("keep");
+  });
+
+  it.each(["complete", "clearCheckpoint"] as const)("lets %s clear a checkpoint already in progress", async (action) => {
+    const { levels } = await local(`checkpoint-active-${action}`);
+    const reads = vi.spyOn(Storage.prototype, "getItem");
+    const active = levels.saveCheckpoint("1", "started");
+    await Promise.resolve();
+    expect(reads).toHaveBeenCalledTimes(1);
+    const queued = levels.saveCheckpoint("1", "drop");
+    await Promise.all([active, queued, levels[action]("1")]);
+    await expect(levels.getCheckpoint("1")).resolves.toBeUndefined();
+  });
+
   it("uses UTC days, expires missed streaks, and keeps archives out of live streaks", async () => {
     const { levels } = await local("daily", { mode: "daily" });
     vi.setSystemTime(new Date("2024-02-29T23:59:59Z"));

@@ -326,6 +326,50 @@ describe("Jumby in an embedded game", () => {
     await failed;
   });
 
+  it("still sends and receives completion IPC after over() and an unanswered checkpoint", async () => {
+    vi.useFakeTimers();
+    try {
+      const { promise, reply } = begin();
+      receive({ ...reply, capabilities: ["save.get", "save.set", "save.delete", "save.getAll"] });
+      await promise;
+      const respondToRead = () => {
+        const message = sent("sdk.request");
+        expect(message).toMatchObject({ method: "save.get" });
+        receive({
+          ...envelope, type: "shell.response", requestId: message.requestId, sessionId,
+          method: "save.get", ok: true, result: { found: false },
+        });
+      };
+
+      sdk.ready();
+      sdk.start();
+      const checkpoint = expect(sdk.levels.saveCheckpoint("1", "first")).rejects.toMatchObject({ code: "TIMEOUT" });
+      await vi.advanceTimersByTimeAsync(0);
+      respondToRead();
+      await vi.advanceTimersByTimeAsync(0);
+      const unanswered = sent("sdk.request");
+      expect(unanswered).toMatchObject({ method: "save.set" });
+
+      const pending = sdk.levels.saveCheckpoint("1", "drop");
+      sdk.over();
+      const completion = sdk.levels.complete("1");
+      await expect(pending).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await checkpoint;
+      respondToRead();
+      await vi.advanceTimersByTimeAsync(0);
+      const write = sent("sdk.request");
+      expect(write).toMatchObject({
+        method: "save.set", params: { value: { levels: { "1": { status: "completed" } } } },
+      });
+      receive({ ...envelope, type: "shell.response", sessionId, requestId: write.requestId, method: "save.set", ok: true, result: null });
+      await expect(completion).resolves.toMatchObject({ status: "completed" });
+      expect(post.mock.calls.filter(([message]) => (message as { type?: string }).type === "sdk.request")).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("emits level analytics and only grants rewarded actions after the shell confirms completion", async () => {
     const { promise, reply } = begin();
     receive({ ...reply, capabilities: ["analytics.track", "ads.showRewarded"] });

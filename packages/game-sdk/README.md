@@ -50,6 +50,8 @@ off.forEach((unsubscribe) => unsubscribe());
 
 Call `ready()` once, before `start()`. After `over()`, report a new run with `restart()`, not another `ready()` or `start()`. Apply incoming controls to the engine; don't report them back with `jumby.pause()` or `jumby.resume()`. Shell controls do not advance the SDK's outgoing run state.
 
+Lifecycle reports such as `over()` are synchronous notifications, not persistence acknowledgments. The SDK does not pause the iframe or stop processing save replies when you call `over()`. Render end-of-run feedback independently of persistence and handle failures from the separate level and save calls.
+
 ## Requests and errors
 
 Prefer the feature modules below for built-in fallbacks. `request(method, params, options?)` calls a typed [wire operation](../protocol/README.md#bridge-operations) directly and rejects with `UNSUPPORTED_CAPABILITY` when the method was not granted. `options.timeoutMs` can extend the session's request timeout; `options.onStart` is used only for ad progress acknowledgments.
@@ -160,6 +162,8 @@ For local development, open two top-level browser tabs on the same localhost ori
 
 The SDK uses shell saves only if all four save capabilities are granted. If one is missing or a request returns `UNAVAILABLE`, `NOT_IMPLEMENTED`, or `UNSUPPORTED_CAPABILITY` before any remote save operation succeeds, saves use game/player-scoped `localStorage`, falling back to memory if blocked or full. A timeout does not switch stores. Once remote storage is active, failures are reported instead of silently changing stores. Local saves don't sync between browsers.
 
+Every queued save operation, including persistence for level progression, has a 10-second deadline that includes queue wait and execution. On expiry it rejects with `JumbyError` code `TIMEOUT`. An expired queued operation won't start, but a shell write that was already sent may still commit even if the SDK doesn't get its acknowledgment in time.
+
 In TypeScript, use `await jumby.save.get<number>("best")` to read a save as `number | undefined`. The type argument describes the expected value; it does not validate the stored value at runtime. Without a type argument, the result is `JsonValue | undefined`.
 
 Pass `save: { schemaVersion: 2, migrate(value, from, to) { ... } }` to initialization to migrate older entries when read, including via `getAll()`. The default schema version is `1`. The migration may return a value or a promise; the SDK persists the migrated value before returning. Don't call the save API recursively or transform reserved SDK keys in a game migration.
@@ -200,7 +204,7 @@ if (id !== undefined) {
 - `current()` returns the first playable unfinished ID in progression order, or `undefined` if none is available (daily mode always returns today).
 - `get(id)` returns `{ status, attempts, completedAt, metrics? }`. Status is `locked`, `unlocked`, or `completed`; `completedAt` is the first completion's UTC ISO timestamp or `null`. Completed levels can be replayed.
 - `start(id)` increments attempts, `complete(id, metrics?)` records completion, and both return the updated record. `fail(id)` reports failure without changing attempts or unlocking the next level. Metrics with a direction keep the best finite number; other JSON metrics keep the latest supplied value. Unchanged metrics are kept.
-- `saveCheckpoint(id, json)`, `getCheckpoint(id)`, and `clearCheckpoint(id)` manage an optional JSON checkpoint. Absent checkpoints return `undefined`; completion and skipping clear the checkpoint, while failures and restarts leave it intact.
+- `saveCheckpoint(id, json)`, `getCheckpoint(id)`, and `clearCheckpoint(id)` manage an optional JSON checkpoint. Rapid queued saves for the same level are combined into one write of the latest value. Completing, skipping, or clearing that level drops its queued checkpoint save; those calls to `saveCheckpoint` resolve without writing. Successful completion or skipping also clears any saved checkpoint. Absent checkpoints return `undefined`; failures and restarts leave existing checkpoints intact.
 - `unlockHint(id, { placement?, onStart? }?)` and `skip(id, { placement?, onStart? }?)` wrap `ads.showRewarded()`. If the ad doesn't complete, they return false without granting a reward. A successful hint returns true so the game can reveal its own hint; a successful skip marks the level completed for progression without recording a new attempt or metrics. A completed level cannot be skipped.
 
 Records are stored by stable ID in the versioned, reserved `_jumby_levels` save value. Reordering, adding, or temporarily removing levels does not erase their records; access to incomplete levels follows the current manifest. Don't write to the key directly or transform it in a game save migration. Save operations serialize within a page but are not transactions across devices. The module automatically emits `level_start`, `level_complete`, `level_fail`, `level_unlock` (manual), `level_hint_unlocked`, and `level_skip` with `{ level, mode, attempts }`; unavailable analytics don't block play.

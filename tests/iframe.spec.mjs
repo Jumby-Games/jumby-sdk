@@ -114,6 +114,26 @@ test.beforeAll(async () => {
     if (url.pathname === "/sdk.js") return serve(response, esm, "text/javascript");
     if (url.pathname === "/global.js") return serve(response, global, "text/javascript");
     if (url.pathname === "/fflate.js") return serve(response, fflate, "text/javascript");
+    if (url.searchParams.has("scroll")) {
+      return serve(response, `
+        <style>
+          html, body { margin: 0; }
+          body { min-height: 2400px; }
+          #archive { height: 140px; overflow: auto; }
+          #archive-list { height: 900px; }
+          #plain { height: 80px; }
+        </style>
+        <div id="archive"><div id="archive-list">Past ladders</div></div>
+        <div id="plain">Canvas</div>
+        <script type="importmap">{"imports":{"@jumby/protocol":"/protocol.js","fflate":"/fflate.js"}}</script>
+        <script type="module">
+          const sdk = (await import("/sdk.js")).jumby;
+          window.sdk = sdk;
+          await sdk.initialize({ gameId: "browser", shellOrigin: ${JSON.stringify(host.origin)} });
+          window.connected = true;
+        </script>
+      `);
+    }
     const isGlobal = url.searchParams.has("global");
     serve(response, `
       <input id="editable">
@@ -131,8 +151,10 @@ test.beforeAll(async () => {
   host = await server((request, response) => {
     const url = new URL(request.url, host.origin);
     if (url.pathname === "/protocol.js") return serve(response, protocol, "text/javascript");
-    const query = url.searchParams.has("global") ? "?global" : "";
+    const query = url.searchParams.has("global") ? "?global" : url.searchParams.has("scroll") ? "?scroll" : "";
+    const frameStyle = url.searchParams.has("scroll") ? "<style>html,body{margin:0}iframe{width:480px;height:280px;border:0}</style>" : "";
     serve(response, `
+      ${frameStyle}
       <iframe id="game" sandbox="allow-scripts allow-same-origin" data-src="${game.origin}/game${query}"></iframe>
       <script type="module">${shellScript}</script>
     `);
@@ -235,6 +257,56 @@ for (const format of ["ESM", "IIFE"]) {
     expect(errors).toEqual([]);
   });
 }
+
+test("hosted iframe wheel scrolls an inner panel and still locks the page", async ({ page }) => {
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto(`${host.origin}/?scroll`);
+  await expect.poll(() => page.frames().some((frame) => frame.url().startsWith(game.origin))).toBe(true);
+  const frame = page.frames().find((frame) => frame.url().startsWith(game.origin));
+  await frame.waitForFunction(() => window.connected);
+
+  const metrics = await frame.evaluate(() => {
+    const panel = document.querySelector("#archive");
+    return {
+      pageCanScroll: document.documentElement.scrollHeight > window.innerHeight,
+      panelCanScroll: panel.scrollHeight > panel.clientHeight,
+      pageY: window.scrollY,
+      panelY: panel.scrollTop,
+    };
+  });
+  expect(metrics).toMatchObject({ pageCanScroll: true, panelCanScroll: true, pageY: 0, panelY: 0 });
+
+  const cancelled = await frame.evaluate(() => {
+    const blocked = (target, options) =>
+      !target.dispatchEvent(new WheelEvent("wheel", { cancelable: true, bubbles: true, ...options }));
+    const item = document.querySelector("#archive-list");
+    return {
+      panel: blocked(item, { deltaY: 80 }),
+      page: blocked(document.querySelector("#plain"), { deltaY: 80 }),
+      zoom: blocked(item, { deltaY: 80, ctrlKey: true }),
+    };
+  });
+  expect(cancelled).toEqual({ panel: false, page: true, zoom: false });
+
+  await frame.locator("#plain").hover();
+  await page.mouse.wheel(0, 400);
+  expect(await frame.evaluate(() => window.scrollY)).toBe(0);
+
+  await frame.locator("#archive").hover();
+  await page.mouse.wheel(0, 240);
+  await expect.poll(() => frame.evaluate(() => document.querySelector("#archive").scrollTop)).toBeGreaterThan(0);
+  expect(await frame.evaluate(() => window.scrollY)).toBe(0);
+
+  await frame.evaluate(() => {
+    const panel = document.querySelector("#archive");
+    panel.scrollTop = panel.scrollHeight;
+  });
+  await frame.locator("#archive").hover();
+  await page.mouse.wheel(0, 400);
+  expect(await frame.evaluate(() => window.scrollY)).toBe(0);
+  expect(errors).toEqual([]);
+});
 
 test("standalone multiplayer syncs two tabs and transfers the room when the host navigates away", async ({ page, context }) => {
   const guest = await context.newPage();

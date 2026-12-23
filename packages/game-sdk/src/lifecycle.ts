@@ -57,10 +57,42 @@ export class Lifecycle {
 }
 
 const scrollKeys = new Set([" ", "Spacebar", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+const scrollableOverflow = new Set(["auto", "scroll", "overlay"]);
+
+function canScrollBy(offset: number, clientSize: number, scrollSize: number, delta: number): boolean {
+  if (delta === 0 || scrollSize - clientSize <= 1) return false;
+  if (delta < 0) return offset > 0;
+  return offset + clientSize < scrollSize - 1;
+}
+
+function elementCanScroll(element: Element, deltaX: number, deltaY: number): boolean {
+  const view = element.ownerDocument.defaultView;
+  if (!view) return false;
+  const style = view.getComputedStyle(element);
+  const overflowX = style.overflowX || style.overflow;
+  const overflowY = style.overflowY || style.overflow;
+  const vertical = deltaY !== 0 && scrollableOverflow.has(overflowY)
+    && canScrollBy(element.scrollTop, element.clientHeight, element.scrollHeight, deltaY);
+  const horizontal = deltaX !== 0 && scrollableOverflow.has(overflowX)
+    && canScrollBy(element.scrollLeft, element.clientWidth, element.scrollWidth, deltaX);
+  return vertical || horizontal;
+}
+
+function innerTargetCanScroll(event: WheelEvent, frame: Window): boolean {
+  const doc = frame.document;
+  const path = event.composedPath();
+  const nodes = path.length > 0 ? path : [event.target];
+  for (const node of nodes) {
+    if (node === doc || node === doc.documentElement || node === doc.body || node === frame) break;
+    if (node instanceof Element && elementCanScroll(node, event.deltaX, event.deltaY)) return true;
+  }
+  return false;
+}
 
 export function lockFrameScroll(frame: Window): () => void {
   const cancelWheel = (event: WheelEvent) => {
-    if (!event.ctrlKey) event.preventDefault();
+    if (event.ctrlKey || innerTargetCanScroll(event, frame)) return;
+    event.preventDefault();
   };
   const cancelKey = (event: KeyboardEvent) => {
     if (!scrollKeys.has(event.key) || event.altKey || event.ctrlKey || event.metaKey) return;
